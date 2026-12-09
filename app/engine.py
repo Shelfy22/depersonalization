@@ -104,7 +104,7 @@ class DetectionEngine:
             raise ServiceError("custom_labels_require_gliner")
         return profile
 
-    def detect(self, text: str, options: Options):
+    def detect(self, text: str, options: Options, organization_terms: list[str] | None = None):
         profile = self.resolve(options)
         entities = [str(e) for e in options.entities]
         findings = []
@@ -135,6 +135,15 @@ class DetectionEngine:
             pattern = re.compile(re.escape(value), re.IGNORECASE)
             findings.extend(
                 Finding(start=m.start(), end=m.end(), entity_type=entity_type, score=1, sources=["dictionary"])
+                for m in pattern.finditer(text)
+            )
+        # Session review terms are deliberately kept separate from caller-provided
+        # generic dictionaries: only these exact terms are eligible for reversible
+        # ORGANIZATION tokenization.
+        for value in organization_terms or []:
+            pattern = re.compile(re.escape(value), re.IGNORECASE)
+            findings.extend(
+                Finding(start=m.start(), end=m.end(), entity_type="ORGANIZATION", score=1, sources=["session_review"])
                 for m in pattern.finditer(text)
             )
         return merge_findings(text, findings)

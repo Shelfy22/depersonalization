@@ -1,0 +1,364 @@
+"""Reversible organization tokens backed by encrypted PostgreSQL session storage.
+
+Only organization names are persisted for restoration. Other detector findings use the
+normal ``Masker`` and are never written to the session database.
+"""
+
+import base64
+import hmac
+import json
+import re
+import secrets
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from psycopg.rows import dict_row
+
+from app.config import Settings
+from app.documents import process_document
+from app.engine import DetectionEngine, Masker
+from app.errors import ServiceError
+from app.schemas import DocumentOptions, EntityType, SessionContext
+
+
+class SessionCipher:
+    """AES-256-GCM envelope used for originals, mappings and user metadata."""
+
+    def __init__(self, encoded_key: str):
+        try:
+            padded = encoded_key.strip() + "=" * (-len(encoded_key.strip()) % 4)
+            key = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (UnicodeEncodeError, ValueError) as exc:
+            raise ValueError("invalid organization mapping key") from exc
+        if len(key) != 32:
+            raise ValueError("organization mapping key must contain exactly 32 bytes")
+        self.key = key
+        self.aead = AESGCM(key)
+
+    def encrypt(self, value: str | bytes, aad: str) -> bytes:
+        plaintext = value.encode("utf-8") if isinstance(value, str) else value
+        nonce = secrets.token_bytes(12)
+        return nonce + self.aead.encrypt(nonce, plaintext, aad.encode("utf-8"))
+
+    def decrypt(self, value: bytes, aad: str) -> bytes:
+        if len(value) < 12 + 16:
+            raise ServiceError("session_storage_unavailable", 503)
+        try:
+            return self.aead.decrypt(value[:12], value[12:], aad.encode("utf-8"))
+        except Exception as exc:
+            raise ServiceError("session_storage_unavailable", 503) from exc
+
+    def digest(self, namespace: str, value: str) -> bytes:
+        return hmac.digest(self.key, f"{namespace}:{value}".encode(), "sha256")
+
+
+class OrganizationMasker(Masker):
+    """Use opaque session tokens for reviewed organizations and normal masks otherwise."""
+
+    def __init__(self, organization_tokens: dict[str, str], mode: str = "replace"):
+        super().__init__(mode)
+        self.organization_tokens = organization_tokens
+
+    def replacement(self, text, finding):
+        if finding.entity_type == "ORGANIZATION" and self.mode != "redact":
+            token = self.organization_tokens.get(text[finding.start : finding.end].casefold())
+            if token:
+                return token
+        return super().replacement(text, finding)
+
+
+class SessionStore:
+    """Small synchronous PostgreSQL repository. Connections are short-lived by design."""
+
+    def __init__(self, settings: Settings):
+        url = settings.database_url.get_secret_value()
+        key = settings.organization_mapping_key.get_secret_value()
+        if not url or not key:
+            raise ServiceError("organization_sessions_not_configured", 503)
+        try:
+            self.cipher = SessionCipher(key)
+        except ValueError as exc:
+            raise RuntimeError("Set ANON_ORGANIZATION_MAPPING_KEY to a base64url 32-byte key") from exc
+        self.database_url = url
+        self.ttl = settings.session_ttl_seconds
+
+    def connect(self):
+        try:
+            return psycopg.connect(self.database_url, row_factory=dict_row)
+        except psycopg.Error as exc:
+            raise ServiceError("session_storage_unavailable", 503) from exc
+
+    def initialize(self):
+        try:
+            with self.connect() as connection, connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS anon_report_sessions (
+                        session_id UUID PRIMARY KEY,
+                        owner_digest BYTEA NOT NULL,
+                        chat_digest BYTEA,
+                        email_ciphertext BYTEA,
+                        filename_ciphertext BYTEA NOT NULL,
+                        source_kind VARCHAR(8) NOT NULL,
+                        source_ciphertext BYTEA NOT NULL,
+                        options_json JSONB NOT NULL,
+                        status VARCHAR(32) NOT NULL,
+                        result_ciphertext BYTEA,
+                        result_mime TEXT,
+                        result_extension VARCHAR(8),
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TIMESTAMPTZ NOT NULL,
+                        finalized_at TIMESTAMPTZ
+                    );
+                    CREATE TABLE IF NOT EXISTS anon_session_organizations (
+                        session_id UUID NOT NULL REFERENCES anon_report_sessions(session_id) ON DELETE CASCADE,
+                        term_digest BYTEA NOT NULL,
+                        term_ciphertext BYTEA NOT NULL,
+                        source VARCHAR(16) NOT NULL,
+                        token VARCHAR(32),
+                        PRIMARY KEY (session_id, term_digest),
+                        UNIQUE (session_id, token)
+                    );
+                    CREATE INDEX IF NOT EXISTS anon_report_sessions_expiry
+                        ON anon_report_sessions (expires_at);
+                    """
+                )
+        except ServiceError:
+            raise
+        except psycopg.Error as exc:
+            raise ServiceError("session_storage_unavailable", 503) from exc
+
+    def _purge(self, cursor):
+        cursor.execute("DELETE FROM anon_report_sessions WHERE expires_at <= CURRENT_TIMESTAMP")
+
+    def create(self, context: SessionContext, kind: str, data: bytes, options: DocumentOptions, terms: list[str]):
+        session_id = uuid.uuid4()
+        owner = self.cipher.digest("owner", context.user_id)
+        expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)
+        options_json = json.dumps(options.model_dump(mode="json"), separators=(",", ":"))
+        try:
+            with self.connect() as connection, connection.cursor() as cursor:
+                self._purge(cursor)
+                cursor.execute(
+                    """
+                    INSERT INTO anon_report_sessions (
+                        session_id, owner_digest, chat_digest, email_ciphertext, filename_ciphertext,
+                        source_kind, source_ciphertext, options_json, status, expires_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, 'review', %s)
+                    """,
+                    (
+                        session_id,
+                        owner,
+                        self.cipher.digest("chat", context.chat_id) if context.chat_id else None,
+                        self.cipher.encrypt(context.user_email, f"email:{session_id}") if context.user_email else None,
+                        self.cipher.encrypt(context.filename, f"filename:{session_id}"),
+                        kind,
+                        self.cipher.encrypt(data, f"source:{session_id}"),
+                        options_json,
+                        expires_at,
+                    ),
+                )
+                self._insert_terms(cursor, session_id, terms, "detected")
+            return str(session_id), expires_at
+        except ServiceError:
+            raise
+        except (psycopg.Error, ValueError, TypeError) as exc:
+            raise ServiceError("session_storage_unavailable", 503) from exc
+
+    def _insert_terms(self, cursor, session_id: uuid.UUID | str, terms: list[str], source: str):
+        for value in _unique_terms(terms):
+            digest = self.cipher.digest("organization", value.casefold())
+            cursor.execute(
+                """
+                INSERT INTO anon_session_organizations (session_id, term_digest, term_ciphertext, source)
+                VALUES (%s, %s, %s, %s) ON CONFLICT (session_id, term_digest) DO NOTHING
+                """,
+                (session_id, digest, self.cipher.encrypt(value, f"organization:{session_id}:{digest.hex()}"), source),
+            )
+
+    def add_terms(self, session_id: str, user_id: str, terms: list[str]):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review"})
+            self._insert_terms(cursor, row["session_id"], terms, "manual")
+            return self._public(cursor, row)
+
+    def get_public(self, session_id: str, user_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review", "awaiting_llm"})
+            return self._public(cursor, row)
+
+    def get_for_finalize(self, session_id: str, user_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review"})
+            return self._decode_row(cursor, row), self._terms(cursor, row["session_id"])
+
+    def save_result(self, session_id: str, user_id: str, output: bytes, mime: str, extension: str, token_map: dict[str, str]):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review"})
+            self._save_tokens(cursor, row["session_id"], token_map)
+            cursor.execute(
+                """
+                UPDATE anon_report_sessions
+                SET status = 'awaiting_llm', result_ciphertext = %s, result_mime = %s,
+                    result_extension = %s, finalized_at = CURRENT_TIMESTAMP
+                WHERE session_id = %s
+                """,
+                (self.cipher.encrypt(output, f"result:{row['session_id']}"), mime, extension, row["session_id"]),
+            )
+
+    def result(self, session_id: str, user_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
+            if not row["result_ciphertext"]:
+                raise ServiceError("session_result_not_available", 409)
+            return (
+                self.cipher.decrypt(row["result_ciphertext"], f"result:{row['session_id']}"),
+                row["result_mime"],
+                row["result_extension"],
+            )
+
+    def restore(self, session_id: str, user_id: str, text: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
+            token_map = self._tokens(cursor, row["session_id"])
+        if not token_map:
+            return text
+        pattern = re.compile("|".join(re.escape(token) for token in sorted(token_map, key=len, reverse=True)))
+        return pattern.sub(lambda match: token_map[match.group(0)], text)
+
+    def cancel(self, session_id: str, user_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review", "awaiting_llm"})
+            cursor.execute("DELETE FROM anon_report_sessions WHERE session_id = %s", (row["session_id"],))
+
+    def _authorized(self, cursor, session_id: str, user_id: str, states: set[str]):
+        try:
+            parsed = uuid.UUID(session_id)
+        except ValueError as exc:
+            raise ServiceError("session_not_found_or_expired", 404) from exc
+        self._purge(cursor)
+        cursor.execute(
+            "SELECT * FROM anon_report_sessions WHERE session_id = %s AND owner_digest = %s",
+            (parsed, self.cipher.digest("owner", user_id)),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise ServiceError("session_not_found_or_expired", 404)
+        if row["status"] not in states:
+            raise ServiceError("session_action_not_allowed", 409)
+        return row
+
+    def _public(self, cursor, row):
+        organizations = [item["term"] for item in self._terms(cursor, row["session_id"])]
+        return {
+            "session_id": str(row["session_id"]),
+            "status": row["status"],
+            "organizations": organizations,
+            "organization_count": len(organizations),
+            "expires_at": row["expires_at"].isoformat(),
+        }
+
+    def _decode_row(self, cursor, row):
+        session_id = row["session_id"]
+        return {
+            "session_id": str(session_id),
+            "kind": row["source_kind"],
+            "data": self.cipher.decrypt(row["source_ciphertext"], f"source:{session_id}"),
+            "filename": self.cipher.decrypt(row["filename_ciphertext"], f"filename:{session_id}").decode("utf-8"),
+            "options": DocumentOptions.model_validate(row["options_json"]),
+        }
+
+    def _terms(self, cursor, session_id):
+        cursor.execute(
+            "SELECT term_digest, term_ciphertext, source FROM anon_session_organizations WHERE session_id = %s ORDER BY source, term_digest",
+            (session_id,),
+        )
+        return [
+            {
+                "term": self.cipher.decrypt(
+                    item["term_ciphertext"], f"organization:{session_id}:{bytes(item['term_digest']).hex()}"
+                ).decode("utf-8"),
+                "source": item["source"],
+                "digest": bytes(item["term_digest"]),
+            }
+            for item in cursor.fetchall()
+        ]
+
+    def _save_tokens(self, cursor, session_id, token_map: dict[str, str]):
+        for term, token in token_map.items():
+            digest = self.cipher.digest("organization", term.casefold())
+            cursor.execute(
+                "UPDATE anon_session_organizations SET token = %s WHERE session_id = %s AND term_digest = %s",
+                (token, session_id, digest),
+            )
+
+    def _tokens(self, cursor, session_id):
+        cursor.execute(
+            "SELECT token, term_digest, term_ciphertext FROM anon_session_organizations WHERE session_id = %s AND token IS NOT NULL",
+            (session_id,),
+        )
+        return {
+            item["token"]: self.cipher.decrypt(
+                item["term_ciphertext"], f"organization:{session_id}:{bytes(item['term_digest']).hex()}"
+            ).decode("utf-8")
+            for item in cursor.fetchall()
+        }
+
+
+class OrganizationSessionService:
+    def __init__(self, store: SessionStore, engine: DetectionEngine):
+        self.store = store
+        self.engine = engine
+
+    def begin(self, context: SessionContext, data: bytes, kind: str, options: DocumentOptions):
+        # Organizations are opt-in in the ordinary API but mandatory in a reversible session.
+        entities = list(dict.fromkeys([*options.entities, EntityType.ORGANIZATION]))
+        session_options = options.model_copy(update={"entities": entities})
+        from app.documents import extract
+
+        extracted = extract(data, kind, self.engine.settings)
+        source = "\n".join(segment.text for segment in extracted.segments)
+        with self.engine.gate:
+            findings = self.engine.detect(source, session_options)
+        terms = [source[item.start : item.end] for item in findings if item.entity_type == "ORGANIZATION"]
+        session_id, _ = self.store.create(context, kind, data, session_options, terms)
+        return self.store.get_public(session_id, context.user_id)
+
+    def finalize(self, session_id: str, user_id: str):
+        session, entries = self.store.get_for_finalize(session_id, user_id)
+        terms = [item["term"] for item in entries]
+        tokens = {term.casefold(): _new_token() for term in terms}
+        masker = OrganizationMasker(tokens, session["options"].mode)
+        with self.engine.gate:
+            output, report = process_document(
+                session["data"],
+                session["kind"],
+                session["options"],
+                self.engine,
+                masker=masker,
+                organization_terms=terms,
+            )
+        self.store.save_result(
+            session_id,
+            user_id,
+            output,
+            report["output_mime"],
+            session["kind"] if session["options"].output == "document" else "txt",
+            tokens,
+        )
+        return report
+
+
+def _unique_terms(values: list[str]):
+    unique = {}
+    for value in values:
+        stripped = value.strip()
+        if stripped:
+            unique.setdefault(stripped.casefold(), stripped)
+    return list(unique.values())
+
+
+def _new_token():
+    return f"[ORG_{secrets.token_hex(8).upper()}]"

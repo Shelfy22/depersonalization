@@ -34,3 +34,7 @@ class Settings(BaseSettings):
     max_jobs: int = Field(default=32, ge=1, le=1000)
     job_ttl_seconds: int = Field(default=1800, ge=10)
     dictionary_path: Path = Path("data/dictionaries.json")
+    # Session mode is intentionally disabled until both values are configured.
+    database_url: SecretStr = SecretStr("")
+    organization_mapping_key: SecretStr = SecretStr("")
+    session_ttl_seconds: int = Field(default=604800, ge=600, le=2_592_000)

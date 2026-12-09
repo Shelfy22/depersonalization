@@ -2,7 +2,7 @@ import hmac
 from contextlib import asynccontextmanager
 from pathlib import PurePath
 
-from fastapi import FastAPI, File, Form, Request, Security, UploadFile
+from fastapi import FastAPI, File, Form, Header, Request, Security, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
@@ -18,9 +18,15 @@ from app.schemas import (
     DictionaryUpsert,
     DocumentOptions,
     EntityType,
+    RestoreRequest,
+    SessionActionRequest,
+    SessionContext,
+    SessionTermsRequest,
+    SessionTextRequest,
     TextRequest,
     TextResponse,
 )
+from app.sessions import OrganizationSessionService, SessionStore
 
 
 class BoundaryMiddleware:
@@ -41,7 +47,7 @@ class BoundaryMiddleware:
                 return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
         limit = (
             self.settings.max_upload_mb * 1024**2 + 128 * 1024
-            if scope["path"] == "/v1/documents"
+            if scope["path"] in {"/v1/documents", "/v1/sessions/documents"}
             else self.settings.max_text_chars * 8 + 128 * 1024
         )
         body = bytearray()
@@ -84,6 +90,15 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         # Loading failure stops startup: never silently fall back to regex-only filtering.
         application.state.engine = engine or await run_in_threadpool(DetectionEngine, settings)
         application.state.jobs = JobManager(application.state.engine)
+        database_url = settings.database_url.get_secret_value()
+        mapping_key = settings.organization_mapping_key.get_secret_value()
+        if bool(database_url) != bool(mapping_key):
+            raise RuntimeError("Set both ANON_DATABASE_URL and ANON_ORGANIZATION_MAPPING_KEY for session mode")
+        application.state.sessions = None
+        if database_url:
+            store = await run_in_threadpool(SessionStore, settings)
+            await run_in_threadpool(store.initialize)
+            application.state.sessions = OrganizationSessionService(store, application.state.engine)
         yield
         application.state.jobs.close()
 
@@ -136,6 +151,7 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             "ocr": False,
             "unsupported_without_media_pipeline": ["BIOMETRIC_DATA"],
             "dictionary_api": "/v1/dictionaries",
+            "organization_session_api": "/v1/sessions" if request.app.state.sessions else None,
             "max_document_chars": settings.max_document_chars,
             "models": {
                 "rubert": settings.rubert_model if detector.rubert else None,
@@ -182,6 +198,81 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     @application.post("/v1/analyze")
     def analyze(request: Request, payload: TextRequest):
         return run_text(request, payload, analyze=True)
+
+    def session_service(request: Request):
+        service = request.app.state.sessions
+        if service is None:
+            raise ServiceError("organization_sessions_not_configured", 503)
+        return service
+
+    @application.post("/v1/sessions/text", status_code=201)
+    def start_text_session(request: Request, payload: SessionTextRequest):
+        context = SessionContext.model_validate(payload.model_dump(include=set(SessionContext.model_fields)))
+        options = DocumentOptions.model_validate(payload.model_dump(include=set(DocumentOptions.model_fields)))
+        return session_service(request).begin(context, payload.text.encode("utf-8"), "txt", options)
+
+    @application.post("/v1/sessions/documents", status_code=201)
+    async def start_document_session(
+        request: Request,
+        file: UploadFile = File(...),
+        context: str = Form(...),
+        options: str = Form("{}"),
+    ):
+        try:
+            if len(context) > 4_000 or len(options) > 64_000:
+                raise ServiceError("options_limit_exceeded", 413)
+            try:
+                parsed_context = SessionContext.model_validate_json(context)
+                parsed_options = DocumentOptions.model_validate_json(options)
+            except (ValidationError, ValueError) as exc:
+                raise ServiceError("invalid_document_options") from exc
+            kind = PurePath(file.filename or "").suffix.lower().lstrip(".")
+            if kind not in {"txt", "docx", "xlsx", "pdf"}:
+                raise ServiceError("unsupported_file_type", 415)
+            data = await file.read(settings.max_upload_mb * 1024**2 + 1)
+            if len(data) > settings.max_upload_mb * 1024**2:
+                raise ServiceError("upload_limit_exceeded", 413)
+            if not data:
+                raise ServiceError("empty_file")
+            return await run_in_threadpool(session_service(request).begin, parsed_context, data, kind, parsed_options)
+        finally:
+            await file.close()
+
+    @application.get("/v1/sessions/{session_id}")
+    def session_status(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
+        return session_service(request).store.get_public(session_id, user_id)
+
+    @application.post("/v1/sessions/{session_id}/organizations")
+    def add_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
+        return session_service(request).store.add_terms(session_id, payload.user_id, payload.terms)
+
+    @application.post("/v1/sessions/{session_id}/finalize")
+    def finalize_session(request: Request, session_id: str, payload: SessionActionRequest):
+        report = session_service(request).finalize(session_id, payload.user_id)
+        return {
+            "session_id": session_id,
+            "status": "awaiting_llm",
+            "result_url": f"/v1/sessions/{session_id}/result",
+            "report": report,
+        }
+
+    @application.get("/v1/sessions/{session_id}/result")
+    def session_result(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
+        output, mime, extension = session_service(request).store.result(session_id, user_id)
+        return Response(
+            output,
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="pseudonymized.{extension}"'},
+        )
+
+    @application.post("/v1/sessions/{session_id}/restore")
+    def restore_session(request: Request, session_id: str, payload: RestoreRequest):
+        return {"text": session_service(request).store.restore(session_id, payload.user_id, payload.text)}
+
+    @application.delete("/v1/sessions/{session_id}", status_code=204)
+    def cancel_session(request: Request, session_id: str, payload: SessionActionRequest):
+        session_service(request).store.cancel(session_id, payload.user_id)
+        return Response(status_code=204)
 
     @application.post("/v1/documents", status_code=202)
     async def documents(request: Request, file: UploadFile = File(...), options: str = Form("{}")):

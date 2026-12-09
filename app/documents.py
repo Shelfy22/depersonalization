@@ -381,11 +381,19 @@ def export_document(extracted: Extracted, masked_segments: list[str], text: str,
     return stream.getvalue(), mime, extracted.kind
 
 
-def process_document(data: bytes, kind: str, options: DocumentOptions, engine: DetectionEngine):
+def process_document(
+    data: bytes,
+    kind: str,
+    options: DocumentOptions,
+    engine: DetectionEngine,
+    *,
+    masker: Masker | None = None,
+    organization_terms: list[str] | None = None,
+):
     extracted = extract(data, kind, engine.settings)
     source = "\n".join(s.text for s in extracted.segments)
-    findings = engine.detect(source, options)
-    masker = Masker(options.mode)
+    findings = engine.detect(source, options, organization_terms=organization_terms)
+    masker = masker or Masker(options.mode)
     masked_text = masker.apply(source, findings)
     engine.assert_no_residual_structured_identifiers(masked_text, options)
     # Reconstruct cells/paragraphs using global findings, including spans crossing boundaries.

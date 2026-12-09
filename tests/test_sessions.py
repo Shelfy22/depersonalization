@@ -1,0 +1,44 @@
+import base64
+
+from app.schemas import EntityType, Finding, Options
+from app.sessions import OrganizationMasker, SessionCipher, _new_token
+
+
+def test_session_cipher_encrypts_and_binds_context():
+    cipher = SessionCipher(base64.urlsafe_b64encode(b"x" * 32).decode().rstrip("="))
+    encrypted = cipher.encrypt("ООО Альфа", "organization:session-a")
+    assert "ООО Альфа".encode() not in encrypted
+    assert cipher.decrypt(encrypted, "organization:session-a") == "ООО Альфа".encode()
+
+
+def test_organization_terms_are_reversible_while_pii_stays_masked(engine):
+    text = "ООО Альфа: director@example.org"
+    options = Options(entities=[EntityType.ORGANIZATION, EntityType.EMAIL])
+    findings = engine.detect(text, options, organization_terms=["ООО Альфа"])
+    masker = OrganizationMasker({"ооо альфа": "[ORG_A1B2C3D4]"})
+    masked = masker.apply(text, findings)
+    assert masked == "[ORG_A1B2C3D4]: [EMAIL_1]"
+    assert "ООО Альфа" not in masked
+    assert "director@example.org" not in masked
+
+
+def test_unreviewed_organization_falls_back_to_irreversible_mask():
+    text = "ООО Альфа"
+    masker = OrganizationMasker({})
+    finding = Finding(start=0, end=len(text), entity_type="ORGANIZATION", score=1, sources=["test"])
+    assert masker.replacement(text, finding) == "[ORGANIZATION_1]"
+
+
+def test_organization_tokens_are_opaque_and_nonsequential():
+    first, second = _new_token(), _new_token()
+    assert first.startswith("[ORG_") and first.endswith("]")
+    assert first != second
+
+
+def test_session_api_requires_database_configuration(client):
+    response = client.post(
+        "/v1/sessions/text",
+        json={"user_id": "employee-42", "filename": "message.txt", "text": "ООО Альфа"},
+    )
+    assert response.status_code == 503
+    assert response.json() == {"error": "organization_sessions_not_configured"}

@@ -86,6 +86,41 @@ class DocumentOptions(Options):
     output: Literal["text", "document"] = "text"
 
 
+class SessionContext(BaseModel):
+    """Identity supplied by the trusted gateway; only user_id authorizes a session."""
+
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=128)
+    chat_id: str | None = Field(default=None, max_length=128)
+    user_email: str | None = Field(default=None, max_length=254)
+    filename: str = Field(min_length=1, max_length=255)
+
+
+class SessionTextRequest(Options, SessionContext):
+    text: str = Field(min_length=1, max_length=100_000)
+
+
+class SessionTermsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=128)
+    terms: list[str] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_terms(self):
+        if any(not value.strip() or len(value) > 200 or "\n" in value or "\r" in value for value in self.terms):
+            raise ValueError("Organization terms must contain 1..200 characters and no line breaks")
+        return self
+
+
+class SessionActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(min_length=1, max_length=128)
+
+
+class RestoreRequest(SessionActionRequest):
+    text: str = Field(min_length=1, max_length=1_000_000)
+
+
 class Finding(BaseModel):
     start: int
     end: int

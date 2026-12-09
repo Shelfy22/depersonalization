@@ -26,7 +26,7 @@ from app.schemas import (
     TextRequest,
     TextResponse,
 )
-from app.sessions import OrganizationSessionService, SessionStore
+from app.sessions import OrganizationSessionService, SessionStore, SessionTaskManager
 
 
 class BoundaryMiddleware:
@@ -95,11 +95,15 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         if bool(database_url) != bool(mapping_key):
             raise RuntimeError("Set both ANON_DATABASE_URL and ANON_ORGANIZATION_MAPPING_KEY for session mode")
         application.state.sessions = None
+        application.state.session_tasks = None
         if database_url:
             store = await run_in_threadpool(SessionStore, settings)
             await run_in_threadpool(store.initialize)
             application.state.sessions = OrganizationSessionService(store, application.state.engine)
+            application.state.session_tasks = SessionTaskManager(application.state.sessions, settings)
         yield
+        if application.state.session_tasks is not None:
+            application.state.session_tasks.close()
         application.state.jobs.close()
 
     application = FastAPI(
@@ -205,11 +209,24 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             raise ServiceError("organization_sessions_not_configured", 503)
         return service
 
+    def session_tasks(request: Request):
+        tasks = request.app.state.session_tasks
+        if tasks is None:
+            raise ServiceError("organization_sessions_not_configured", 503)
+        return tasks
+
     @application.post("/v1/sessions/text", status_code=201)
     def start_text_session(request: Request, payload: SessionTextRequest):
         context = SessionContext.model_validate(payload.model_dump(include=set(SessionContext.model_fields)))
         options = DocumentOptions.model_validate(payload.model_dump(include=set(DocumentOptions.model_fields)))
-        return session_service(request).begin(context, payload.text.encode("utf-8"), "txt", options)
+        service = session_service(request)
+        result = service.begin(context, payload.text.encode("utf-8"), "txt", options)
+        try:
+            session_tasks(request).submit_detection(result["session_id"])
+        except ServiceError:
+            service.store.cancel(result["session_id"], context.user_id)
+            raise
+        return result
 
     @application.post("/v1/sessions/documents", status_code=201)
     async def start_document_session(
@@ -234,7 +251,14 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
                 raise ServiceError("upload_limit_exceeded", 413)
             if not data:
                 raise ServiceError("empty_file")
-            return await run_in_threadpool(session_service(request).begin, parsed_context, data, kind, parsed_options)
+            service = session_service(request)
+            result = await run_in_threadpool(service.begin, parsed_context, data, kind, parsed_options)
+            try:
+                session_tasks(request).submit_detection(result["session_id"])
+            except ServiceError:
+                service.store.cancel(result["session_id"], parsed_context.user_id)
+                raise
+            return result
         finally:
             await file.close()
 
@@ -256,14 +280,19 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     def add_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
         return session_service(request).store.add_terms(session_id, payload.user_id, payload.terms)
 
-    @application.post("/v1/sessions/{session_id}/finalize")
+    @application.post("/v1/sessions/{session_id}/finalize", status_code=202)
     def finalize_session(request: Request, session_id: str, payload: SessionActionRequest):
-        report = session_service(request).finalize(session_id, payload.user_id)
+        service = session_service(request)
+        result = service.claim_finalization(session_id, payload.user_id)
+        try:
+            session_tasks(request).submit_finalization(session_id)
+        except ServiceError:
+            service.store.revert_finalization(session_id)
+            raise
         return {
             "session_id": session_id,
-            "status": "awaiting_llm",
-            "result_url": f"/v1/sessions/{session_id}/result",
-            "report": report,
+            "status": result["status"],
+            "status_url": f"/v1/sessions/{session_id}",
         }
 
     @application.get("/v1/sessions/{session_id}/result")
@@ -275,6 +304,10 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             headers={"Content-Disposition": f'attachment; filename="pseudonymized.{extension}"'},
         )
 
+    @application.post("/v1/sessions/{session_id}/download-link")
+    def session_download_link(request: Request, session_id: str, payload: SessionActionRequest):
+        return session_service(request).store.issue_download_token(session_id, payload.user_id)
+
     @application.post("/v1/sessions/{session_id}/restore")
     def restore_session(request: Request, session_id: str, payload: RestoreRequest):
         return {"text": session_service(request).store.restore(session_id, payload.user_id, payload.text)}
@@ -283,6 +316,16 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     def cancel_session(request: Request, session_id: str, payload: SessionActionRequest):
         session_service(request).store.cancel(session_id, payload.user_id)
         return Response(status_code=204)
+
+    @application.get("/downloads/{token}")
+    def download_session_result(request: Request, token: str):
+        """One-time opaque download URL; authorization occurred when the link was minted."""
+        output, mime, extension = session_service(request).store.consume_download_token(token)
+        return Response(
+            output,
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="pseudonymized.{extension}"'},
+        )
 
     @application.post("/v1/documents", status_code=202)
     async def documents(request: Request, file: UploadFile = File(...), options: str = Form("{}")):

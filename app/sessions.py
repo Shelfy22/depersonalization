@@ -7,8 +7,10 @@ normal ``Masker`` and are never written to the session database.
 import base64
 import hmac
 import json
+import queue
 import re
 import secrets
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -83,6 +85,7 @@ class SessionStore:
             raise RuntimeError("Set ANON_ORGANIZATION_MAPPING_KEY to a base64url 32-byte key") from exc
         self.database_url = url
         self.ttl = settings.session_ttl_seconds
+        self.download_ttl = settings.download_token_ttl_seconds
 
     def connect(self):
         try:
@@ -108,6 +111,7 @@ class SessionStore:
                         result_ciphertext BYTEA,
                         result_mime TEXT,
                         result_extension VARCHAR(8),
+                        error_code VARCHAR(80),
                         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         expires_at TIMESTAMPTZ NOT NULL,
                         finalized_at TIMESTAMPTZ
@@ -123,6 +127,14 @@ class SessionStore:
                     );
                     CREATE INDEX IF NOT EXISTS anon_report_sessions_expiry
                         ON anon_report_sessions (expires_at);
+                    CREATE TABLE IF NOT EXISTS anon_session_download_tokens (
+                        token_digest BYTEA PRIMARY KEY,
+                        session_id UUID NOT NULL REFERENCES anon_report_sessions(session_id) ON DELETE CASCADE,
+                        expires_at TIMESTAMPTZ NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS anon_session_download_tokens_expiry
+                        ON anon_session_download_tokens (expires_at);
+                    ALTER TABLE anon_report_sessions ADD COLUMN IF NOT EXISTS error_code VARCHAR(80);
                     """
                 )
         except ServiceError:
@@ -132,8 +144,9 @@ class SessionStore:
 
     def _purge(self, cursor):
         cursor.execute("DELETE FROM anon_report_sessions WHERE expires_at <= CURRENT_TIMESTAMP")
+        cursor.execute("DELETE FROM anon_session_download_tokens WHERE expires_at <= CURRENT_TIMESTAMP")
 
-    def create(self, context: SessionContext, kind: str, data: bytes, options: DocumentOptions, terms: list[str]):
+    def create(self, context: SessionContext, kind: str, data: bytes, options: DocumentOptions):
         session_id = uuid.uuid4()
         owner = self.cipher.digest("owner", context.user_id)
         expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)
@@ -146,7 +159,7 @@ class SessionStore:
                     INSERT INTO anon_report_sessions (
                         session_id, owner_digest, chat_digest, email_ciphertext, filename_ciphertext,
                         source_kind, source_ciphertext, options_json, status, expires_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, 'review', %s)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, 'detecting', %s)
                     """,
                     (
                         session_id,
@@ -160,7 +173,6 @@ class SessionStore:
                         expires_at,
                     ),
                 )
-                self._insert_terms(cursor, session_id, terms, "detected")
             return str(session_id), expires_at
         except ServiceError:
             raise
@@ -186,7 +198,7 @@ class SessionStore:
 
     def get_public(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review", "awaiting_llm"})
+            row = self._authorized(cursor, session_id, user_id, _VISIBLE_STATES)
             return self._public(cursor, row)
 
     def active(self, user_id: str, chat_id: str):
@@ -196,7 +208,7 @@ class SessionStore:
             cursor.execute(
                 """
                 SELECT * FROM anon_report_sessions
-                WHERE owner_digest = %s AND chat_digest = %s AND status IN ('review', 'awaiting_llm')
+                WHERE owner_digest = %s AND chat_digest = %s AND status IN ('detecting', 'review', 'finalizing', 'awaiting_llm')
                 ORDER BY created_at DESC
                 LIMIT 20
                 """,
@@ -204,14 +216,45 @@ class SessionStore:
             )
             return {"sessions": [self._public(cursor, row) for row in cursor.fetchall()]}
 
-    def get_for_finalize(self, session_id: str, user_id: str):
+    def get_for_detection(self, session_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._internal(cursor, session_id, {"detecting"})
+            return self._decode_row(cursor, row)
+
+    def complete_detection(self, session_id: str, terms: list[str]):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._internal(cursor, session_id, {"detecting"})
+            self._insert_terms(cursor, row["session_id"], terms, "detected")
+            cursor.execute(
+                "UPDATE anon_report_sessions SET status = 'review', error_code = NULL WHERE session_id = %s",
+                (row["session_id"],),
+            )
+
+    def claim_finalization(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, {"review"})
+            cursor.execute(
+                "UPDATE anon_report_sessions SET status = 'finalizing', error_code = NULL WHERE session_id = %s",
+                (row["session_id"],),
+            )
+            row["status"] = "finalizing"
+            return self._public(cursor, row)
+
+    def get_for_finalization(self, session_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._internal(cursor, session_id, {"finalizing"})
             return self._decode_row(cursor, row), self._terms(cursor, row["session_id"])
 
-    def save_result(self, session_id: str, user_id: str, output: bytes, mime: str, extension: str, token_map: dict[str, str]):
+    def revert_finalization(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review"})
+            cursor.execute(
+                "UPDATE anon_report_sessions SET status = 'review' WHERE session_id = %s AND status = 'finalizing'",
+                (session_id,),
+            )
+
+    def save_result(self, session_id: str, output: bytes, mime: str, extension: str, token_map: dict[str, str]):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._internal(cursor, session_id, {"finalizing"})
             self._save_tokens(cursor, row["session_id"], token_map)
             cursor.execute(
                 """
@@ -223,11 +266,65 @@ class SessionStore:
                 (self.cipher.encrypt(output, f"result:{row['session_id']}"), mime, extension, row["session_id"]),
             )
 
+    def fail(self, session_id: str, code: str):
+        try:
+            with self.connect() as connection, connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE anon_report_sessions SET status = 'failed', error_code = %s
+                    WHERE session_id = %s AND status IN ('detecting', 'finalizing')
+                    """,
+                    (code[:80], session_id),
+                )
+        except ServiceError:
+            # There is no safe secondary persistence channel for an unavailable database.
+            pass
+
     def result(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
             if not row["result_ciphertext"]:
                 raise ServiceError("session_result_not_available", 409)
+            return (
+                self.cipher.decrypt(row["result_ciphertext"], f"result:{row['session_id']}"),
+                row["result_mime"],
+                row["result_extension"],
+            )
+
+    def issue_download_token(self, session_id: str, user_id: str):
+        token = secrets.token_urlsafe(32)
+        expires_at = datetime.now(UTC) + timedelta(seconds=self.download_ttl)
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
+            if not row["result_ciphertext"]:
+                raise ServiceError("session_result_not_available", 409)
+            self._purge(cursor)
+            cursor.execute(
+                "INSERT INTO anon_session_download_tokens (token_digest, session_id, expires_at) VALUES (%s, %s, %s)",
+                (self.cipher.digest("download", token), row["session_id"], expires_at),
+            )
+        return {"download_path": f"/downloads/{token}", "expires_at": expires_at.isoformat()}
+
+    def consume_download_token(self, token: str):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token):
+            raise ServiceError("download_not_found_or_expired", 410)
+        with self.connect() as connection, connection.cursor() as cursor:
+            self._purge(cursor)
+            cursor.execute(
+                """
+                DELETE FROM anon_session_download_tokens
+                WHERE token_digest = %s AND expires_at > CURRENT_TIMESTAMP
+                RETURNING session_id
+                """,
+                (self.cipher.digest("download", token),),
+            )
+            item = cursor.fetchone()
+            if item is None:
+                raise ServiceError("download_not_found_or_expired", 410)
+            cursor.execute("SELECT * FROM anon_report_sessions WHERE session_id = %s", (item["session_id"],))
+            row = cursor.fetchone()
+            if row is None or row["status"] != "awaiting_llm" or not row["result_ciphertext"]:
+                raise ServiceError("download_not_found_or_expired", 410)
             return (
                 self.cipher.decrypt(row["result_ciphertext"], f"result:{row['session_id']}"),
                 row["result_mime"],
@@ -245,7 +342,7 @@ class SessionStore:
 
     def cancel(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review", "awaiting_llm"})
+            row = self._authorized(cursor, session_id, user_id, _VISIBLE_STATES)
             cursor.execute("DELETE FROM anon_report_sessions WHERE session_id = %s", (row["session_id"],))
 
     def _authorized(self, cursor, session_id: str, user_id: str, states: set[str]):
@@ -265,6 +362,20 @@ class SessionStore:
             raise ServiceError("session_action_not_allowed", 409)
         return row
 
+    def _internal(self, cursor, session_id: str, states: set[str]):
+        try:
+            parsed = uuid.UUID(session_id)
+        except ValueError as exc:
+            raise ServiceError("session_not_found_or_expired", 404) from exc
+        self._purge(cursor)
+        cursor.execute("SELECT * FROM anon_report_sessions WHERE session_id = %s", (parsed,))
+        row = cursor.fetchone()
+        if row is None:
+            raise ServiceError("session_not_found_or_expired", 404)
+        if row["status"] not in states:
+            raise ServiceError("session_action_not_allowed", 409)
+        return row
+
     def _public(self, cursor, row):
         organizations = [item["term"] for item in self._terms(cursor, row["session_id"])]
         return {
@@ -273,6 +384,7 @@ class SessionStore:
             "organizations": organizations,
             "organization_count": len(organizations),
             "expires_at": row["expires_at"].isoformat(),
+            **({"error": row["error_code"]} if row.get("error_code") else {}),
         }
 
     def _decode_row(self, cursor, row):
@@ -331,18 +443,25 @@ class OrganizationSessionService:
         # Organizations are opt-in in the ordinary API but mandatory in a reversible session.
         entities = list(dict.fromkeys([*options.entities, EntityType.ORGANIZATION]))
         session_options = options.model_copy(update={"entities": entities})
-        from app.documents import extract
-
-        extracted = extract(data, kind, self.engine.settings)
-        source = "\n".join(segment.text for segment in extracted.segments)
-        with self.engine.gate:
-            findings = self.engine.detect(source, session_options)
-        terms = [source[item.start : item.end] for item in findings if item.entity_type == "ORGANIZATION"]
-        session_id, _ = self.store.create(context, kind, data, session_options, terms)
+        session_id, _ = self.store.create(context, kind, data, session_options)
         return self.store.get_public(session_id, context.user_id)
 
-    def finalize(self, session_id: str, user_id: str):
-        session, entries = self.store.get_for_finalize(session_id, user_id)
+    def detect(self, session_id: str):
+        from app.documents import extract
+
+        session = self.store.get_for_detection(session_id)
+        extracted = extract(session["data"], session["kind"], self.engine.settings)
+        source = "\n".join(segment.text for segment in extracted.segments)
+        with self.engine.gate:
+            findings = self.engine.detect(source, session["options"])
+        terms = [source[item.start : item.end] for item in findings if item.entity_type == "ORGANIZATION"]
+        self.store.complete_detection(session_id, terms)
+
+    def claim_finalization(self, session_id: str, user_id: str):
+        return self.store.claim_finalization(session_id, user_id)
+
+    def finalize(self, session_id: str):
+        session, entries = self.store.get_for_finalization(session_id)
         terms = [item["term"] for item in entries]
         tokens = {term.casefold(): _new_token() for term in terms}
         masker = OrganizationMasker(tokens, session["options"].mode)
@@ -357,13 +476,65 @@ class OrganizationSessionService:
             )
         self.store.save_result(
             session_id,
-            user_id,
             output,
             report["output_mime"],
             session["kind"] if session["options"].output == "document" else "txt",
             tokens,
         )
         return report
+
+
+class SessionTaskManager:
+    """Bounded one-worker queue; model inference remains serialized by engine.gate."""
+
+    def __init__(self, sessions: OrganizationSessionService, settings: Settings):
+        self.sessions = sessions
+        self.pending = queue.Queue(maxsize=settings.queue_size)
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._work, daemon=True, name="organization-session-worker")
+        self.thread.start()
+
+    def submit_detection(self, session_id: str):
+        self._submit("detect", session_id)
+
+    def submit_finalization(self, session_id: str):
+        self._submit("finalize", session_id)
+
+    def _submit(self, action: str, session_id: str):
+        if self.stopping.is_set():
+            raise ServiceError("session_queue_unavailable", 503)
+        try:
+            self.pending.put_nowait((action, session_id))
+        except queue.Full as exc:
+            raise ServiceError("session_queue_full", 429) from exc
+
+    def _work(self):
+        while not self.stopping.is_set():
+            try:
+                action, session_id = self.pending.get(timeout=1)
+            except queue.Empty:
+                continue
+            try:
+                if action == "detect":
+                    self.sessions.detect(session_id)
+                else:
+                    self.sessions.finalize(session_id)
+            except ServiceError as exc:
+                self.sessions.store.fail(session_id, exc.code)
+            except Exception:
+                self.sessions.store.fail(session_id, "session_processing_failed")
+            finally:
+                self.pending.task_done()
+
+    def close(self):
+        self.stopping.set()
+        self.thread.join(timeout=5)
+        while True:
+            try:
+                self.pending.get_nowait()
+                self.pending.task_done()
+            except queue.Empty:
+                break
 
 
 def _unique_terms(values: list[str]):
@@ -377,3 +548,6 @@ def _unique_terms(values: list[str]):
 
 def _new_token():
     return f"[ORG_{secrets.token_hex(8).upper()}]"
+
+
+_VISIBLE_STATES = {"detecting", "review", "finalizing", "awaiting_llm", "failed"}

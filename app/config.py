@@ -38,3 +38,4 @@ class Settings(BaseSettings):
     database_url: SecretStr = SecretStr("")
     organization_mapping_key: SecretStr = SecretStr("")
     session_ttl_seconds: int = Field(default=604800, ge=600, le=2_592_000)
+    download_token_ttl_seconds: int = Field(default=300, ge=30, le=900)

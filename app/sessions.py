@@ -189,6 +189,21 @@ class SessionStore:
             row = self._authorized(cursor, session_id, user_id, {"review", "awaiting_llm"})
             return self._public(cursor, row)
 
+    def active(self, user_id: str, chat_id: str):
+        """List, rather than guess, all non-expired sessions for one chat context."""
+        with self.connect() as connection, connection.cursor() as cursor:
+            self._purge(cursor)
+            cursor.execute(
+                """
+                SELECT * FROM anon_report_sessions
+                WHERE owner_digest = %s AND chat_digest = %s AND status IN ('review', 'awaiting_llm')
+                ORDER BY created_at DESC
+                LIMIT 20
+                """,
+                (self.cipher.digest("owner", user_id), self.cipher.digest("chat", chat_id)),
+            )
+            return {"sessions": [self._public(cursor, row) for row in cursor.fetchall()]}
+
     def get_for_finalize(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, {"review"})

@@ -238,6 +238,16 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         finally:
             await file.close()
 
+    # This fixed route must precede /v1/sessions/{session_id}; otherwise the
+    # literal word "active" would be treated as an invalid session UUID.
+    @application.get("/v1/sessions/active")
+    def active_sessions(
+        request: Request,
+        user_id: str = Header(..., alias="X-User-Id"),
+        chat_id: str = Header(..., alias="X-Chat-Id"),
+    ):
+        return session_service(request).store.active(user_id, chat_id)
+
     @application.get("/v1/sessions/{session_id}")
     def session_status(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
         return session_service(request).store.get_public(session_id, user_id)

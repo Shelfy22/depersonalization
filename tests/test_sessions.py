@@ -42,3 +42,9 @@ def test_session_api_requires_database_configuration(client):
     )
     assert response.status_code == 503
     assert response.json() == {"error": "organization_sessions_not_configured"}
+
+
+def test_active_sessions_requires_database_configuration(client):
+    response = client.get("/v1/sessions/active", headers={"X-User-Id": "employee-42", "X-Chat-Id": "chat-1"})
+    assert response.status_code == 503
+    assert response.json() == {"error": "organization_sessions_not_configured"}

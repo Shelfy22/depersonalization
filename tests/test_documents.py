@@ -28,6 +28,12 @@ def test_docx_split_runs_tables_headers_and_hidden_metadata(engine):
     with zipfile.ZipFile(io.BytesIO(output)) as archive:
         content = b"\n".join(archive.read(n) for n in archive.namelist())
         assert not any(name.startswith("docProps/thumbnail.") for name in archive.namelist())
+        assert b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"' in archive.read(
+            "[Content_Types].xml"
+        )
+        assert b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"' in archive.read(
+            "_rels/.rels"
+        )
     for secret in [b"test@example.ru", b"other@example.ru", b"header@example.ru", b"secret-author"]:
         assert secret not in content
     cleaned = Document(io.BytesIO(output))
@@ -45,6 +51,7 @@ def test_docx_business_code_column_is_not_masked_as_an_inn(engine):
     # Valid INN checksum, but this document declares the column to be a business code.
     table.cell(1, 0).text = "7707083893"
     table.cell(1, 1).text = "Тестовая компания"
+    document.add_paragraph("В описании повторяется бизнес-код 7707083893.")
     stream = io.BytesIO()
     document.save(stream)
     output, report = process_document(
@@ -52,6 +59,7 @@ def test_docx_business_code_column_is_not_masked_as_an_inn(engine):
     )
     cleaned = Document(io.BytesIO(output))
     assert cleaned.tables[0].cell(1, 0).text == "7707083893"
+    assert "7707083893" in cleaned.paragraphs[-1].text
     assert "INN" not in report["counts"]
 
 

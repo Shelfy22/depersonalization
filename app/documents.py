@@ -377,7 +377,6 @@ def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: 
     stream = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as target:
         parts = {location[0] for location in replacements}
-        removed_thumbnails = {member.filename for member in source.infolist() if member.filename.startswith("docProps/thumbnail.")}
         for member in source.infolist():
             # Office previews can be a screenshot of the original first page.
             # Never keep it after text anonymization.
@@ -398,21 +397,33 @@ def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: 
                         node.text = ""
                 content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
             elif member.filename == "_rels/.rels":
-                root = ElementTree.fromstring(content)
-                for node in list(root):
-                    target_name = node.attrib.get("Target", "").lstrip("/")
-                    if target_name in removed_thumbnails:
-                        root.remove(node)
-                content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+                content = _remove_thumbnail_relationship(content)
             elif member.filename == "[Content_Types].xml":
-                root = ElementTree.fromstring(content)
-                for node in list(root):
-                    part_name = node.attrib.get("PartName", "").lstrip("/")
-                    if part_name in removed_thumbnails:
-                        root.remove(node)
-                content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+                content = _remove_thumbnail_content_type(content)
             target.writestr(member, content)
     return stream.getvalue()
+
+
+def _remove_thumbnail_relationship(content: bytes) -> bytes:
+    """Remove only the thumbnail node without rewriting package-level namespaces.
+
+    ``[Content_Types].xml`` and ``_rels/.rels`` are package root files. Some
+    office suites are sensitive to namespace-prefix rewrites in those files even
+    when the resulting XML is technically valid, so XML serialization is avoided.
+    """
+    return re.sub(
+        rb"<Relationship\b[^>]*\bTarget=[\"']/?docProps/thumbnail\.[^\"']+[\"'][^>]*/>",
+        b"",
+        content,
+    )
+
+
+def _remove_thumbnail_content_type(content: bytes) -> bytes:
+    return re.sub(
+        rb"<Override\b[^>]*\bPartName=[\"']/docProps/thumbnail\.[^\"']+[\"'][^>]*/>",
+        b"",
+        content,
+    )
 
 
 def _docx_table_context(root):
@@ -464,12 +475,24 @@ _STRUCTURED_IDENTIFIER_TYPES = {
 
 def filter_document_context_findings(extracted: Extracted, findings):
     """Do not interpret table labels or declared business-code columns as PII values."""
+    source = "\n".join(item.text for item in extracted.segments)
     ranges = []
     cursor = 0
     for segment in extracted.segments:
         end = cursor + len(segment.text)
         ranges.append((cursor, end, segment))
         cursor = end + 1
+    # A document can repeat the same code in a table and later in prose. Once a
+    # value is declared as a business code in a recognised ``Код`` column, keep
+    # that classification across this document instead of treating a valid
+    # checksum coincidentally as a personal INN in another paragraph.
+    business_codes = {
+        _digits(segment.text)
+        for _, _, segment in ranges
+        if segment.field_name
+        and _normalize_field_name(segment.field_name) in _BUSINESS_CODE_HEADERS
+        and _digits(segment.text)
+    }
     kept = []
     for finding in findings:
         segment = next(
@@ -485,12 +508,18 @@ def filter_document_context_findings(extracted: Extracted, findings):
             and finding.entity_type in _STRUCTURED_IDENTIFIER_TYPES
         ):
             continue
+        if finding.entity_type in {"INN", "IIN"} and _digits(source[finding.start : finding.end]) in business_codes:
+            continue
         kept.append(finding)
     return kept
 
 
 def _normalize_field_name(value: str) -> str:
     return " ".join(value.casefold().split())
+
+
+def _digits(value: str) -> str:
+    return re.sub(r"\D", "", value)
 
 
 def _docx_paragraph_text(paragraph):

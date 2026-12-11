@@ -13,10 +13,13 @@ from app.schemas import DocumentOptions, Finding
 
 def test_docx_split_runs_tables_headers_and_hidden_metadata(engine):
     document = Document()
+    paragraph = document.add_heading("Styled heading", level=1)
     paragraph = document.add_paragraph()
     paragraph.add_run("test@")
     paragraph.add_run("example.ru")
-    document.add_table(rows=1, cols=1).cell(0, 0).text = "other@example.ru"
+    table = document.add_table(rows=1, cols=1)
+    table.style = "Table Grid"
+    table.cell(0, 0).text = "other@example.ru"
     document.sections[0].header.paragraphs[0].text = "header@example.ru"
     document.core_properties.author = "secret-author"
     stream = io.BytesIO()
@@ -26,6 +29,10 @@ def test_docx_split_runs_tables_headers_and_hidden_metadata(engine):
         content = b"\n".join(archive.read(n) for n in archive.namelist())
     for secret in [b"test@example.ru", b"other@example.ru", b"header@example.ru", b"secret-author"]:
         assert secret not in content
+    cleaned = Document(io.BytesIO(output))
+    assert len(cleaned.tables) == 1
+    assert cleaned.tables[0].cell(0, 0).text.startswith("[EMAIL_")
+    assert cleaned.paragraphs[0].style.name == "Heading 1"
     assert report["counts"]["EMAIL"] == 3
 
 

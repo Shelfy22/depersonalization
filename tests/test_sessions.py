@@ -22,6 +22,20 @@ def test_organization_terms_are_reversible_while_pii_stays_masked(engine):
     assert "director@example.org" not in masked
 
 
+def test_reviewed_organization_wins_over_overlapping_model_finding(engine, monkeypatch):
+    text = "Деан"
+    original_detect = engine.rules.analyze
+
+    def conflicting_detect(value, entities, artifacts):
+        result = original_detect(value, entities, artifacts)
+        return [type("Result", (), {"start": 0, "end": 4, "entity_type": "PERSON", "score": 0.9})(), *result]
+
+    monkeypatch.setattr(engine.rules, "analyze", conflicting_detect)
+    options = Options(entities=[EntityType.PERSON, EntityType.ORGANIZATION])
+    findings = engine.detect(text, options, organization_terms=["Деан"])
+    assert [(item.entity_type, item.start, item.end) for item in findings] == [("ORGANIZATION", 0, 4)]
+
+
 def test_unreviewed_organization_falls_back_to_irreversible_mask():
     text = "ООО Альфа"
     masker = OrganizationMasker({})

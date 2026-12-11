@@ -6,7 +6,13 @@ from presidio_analyzer import EntityRecognizer, RecognizerResult
 
 from app.config import Settings
 from app.errors import ServiceError
-from app.rules import is_address_context, is_business_amount_context, is_business_person_field
+from app.rules import (
+    is_address_context,
+    is_business_amount_context,
+    is_business_person_field,
+    valid_iin,
+    valid_inn,
+)
 
 RUBERT_LABELS = {
     **dict.fromkeys(["FIRST_NAME", "LAST_NAME", "MIDDLE_NAME", "PER", "PERSON"], "PERSON"),
@@ -109,16 +115,15 @@ class RubertRecognizer(EntityRecognizer):
             for item in self.pipe(chunk, stride=128, batch_size=1):
                 kind = RUBERT_LABELS.get(item["entity_group"])
                 start, end = int(item["start"]), int(item["end"])
-                value = text[start:end]
+                absolute_start, absolute_end = offset + start, offset + end
+                value = text[absolute_start:absolute_end]
                 if (
                     kind in entities
                     and float(item["score"]) >= self.settings.rubert_threshold
-                    and usable_model_span(kind, value, text, start, end)
+                    and usable_model_span(kind, value, text, absolute_start, absolute_end)
                 ):
                     results.append(
-                        RecognizerResult(
-                            kind, offset + start, offset + end, float(item["score"])
-                        )
+                        RecognizerResult(kind, absolute_start, absolute_end, float(item["score"]))
                     )
         return results
 
@@ -137,6 +142,13 @@ def usable_model_span(kind: str | None, value: str, text: str = "", start: int =
         return len(compact) >= 3 and is_address_context(text, start, end, value)
     if kind == "FINANCIAL_AMOUNT":
         return bool(compact) and not is_business_amount_context(text, start, end)
+    if kind == "PHONE":
+        phone_digits = re.sub(r"\D", "", value)
+        return len(phone_digits) in {10, 11} and (len(phone_digits) == 10 or phone_digits[0] in {"7", "8"})
+    if kind == "INN":
+        return valid_inn(value)
+    if kind == "IIN":
+        return valid_iin(value)
     return bool(compact)
 
 

@@ -184,6 +184,14 @@ def test_selected_categories_dictionary_and_unicode_offsets(engine):
     assert text[email.start : email.end] == "x@y.ru"
 
 
+def test_model_identifiers_do_not_mask_business_codes_or_amount_fragments():
+    assert not usable_model_span("PHONE", "278108656")
+    assert not usable_model_span("PHONE", "326 346")
+    assert usable_model_span("PHONE", "+7 916 482-73-19")
+    assert not usable_model_span("INN", "278108656")
+    assert usable_model_span("INN", "7707083893")
+
+
 def test_models_never_fall_back_to_rules(engine):
     with pytest.raises(ServiceError, match="rubert_not_enabled"):
         engine.anonymize("Иванов", Options(profile="rubert"))

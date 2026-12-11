@@ -140,13 +140,28 @@ class DetectionEngine:
         # Session review terms are deliberately kept separate from caller-provided
         # generic dictionaries: only these exact terms are eligible for reversible
         # ORGANIZATION tokenization.
+        approved_organizations = []
         for value in organization_terms or []:
             pattern = re.compile(re.escape(value), re.IGNORECASE)
-            findings.extend(
+            approved_organizations.extend(
                 Finding(start=m.start(), end=m.end(), entity_type="ORGANIZATION", score=1, sources=["session_review"])
                 for m in pattern.finditer(text)
             )
-        return merge_findings(text, findings)
+        if not approved_organizations:
+            return merge_findings(text, findings)
+
+        # A reviewed organization is an explicit business decision, not a model
+        # guess. Its exact span must stay reversible even if a generic NER model
+        # also labels it as a person, address or another type. Resolve nested
+        # reviewed terms deterministically (the longest value wins) and remove
+        # only conflicting spans; PII outside the organization remains masked.
+        approved = _non_overlapping_organizations(approved_organizations)
+        findings = [
+            finding
+            for finding in findings
+            if not any(finding.start < item.end and item.start < finding.end for item in approved)
+        ]
+        return merge_findings(text, [*findings, *approved])
 
     def anonymize(self, text: str, options: Options, masker: Masker | None = None):
         findings = self.detect(text, options)
@@ -170,3 +185,11 @@ class DetectionEngine:
         audited = {"IIN", "SNILS", "BIOMETRIC_ID", "EMPLOYEE_ID"} & {str(item) for item in options.entities}
         if self.rules.analyze(text, list(audited), None):
             raise ServiceError("residual_structured_identifier_detected", 422)
+
+
+def _non_overlapping_organizations(findings: list[Finding]) -> list[Finding]:
+    selected = []
+    for finding in sorted(findings, key=lambda item: (item.start, -(item.end - item.start), item.end)):
+        if not any(finding.start < item.end and item.start < finding.end for item in selected):
+            selected.append(finding)
+    return selected

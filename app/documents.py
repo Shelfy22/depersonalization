@@ -14,6 +14,9 @@ from app.errors import ServiceError
 from app.schemas import DocumentOptions
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+DOCX_TEXT_NODES = {W + "t", W + "delText"}
+DOCX_BREAK_NODES = {W + "tab", W + "br", W + "cr"}
 
 
 @dataclass
@@ -52,7 +55,7 @@ def check_zip(data: bytes, settings: Settings):
 
 
 def extract_docx(data: bytes, settings: Settings):
-    result = Extracted("docx", warnings=["document_rebuilt_without_original_layout_or_metadata"])
+    result = Extracted("docx", warnings=["docx_layout_preserved_with_run_level_replacement"])
     with check_zip(data, settings) as archive:
         names = archive.namelist()
         if "word/document.xml" not in names:
@@ -72,18 +75,10 @@ def extract_docx(data: bytes, settings: Settings):
                 for node in root.iter()
             ):
                 raise ServiceError("unsupported_office_content")
-            for paragraph in root.iter(W + "p"):
-                text = "".join(
-                    (node.text or "")
-                    if node.tag in {W + "t", W + "delText"}
-                    else "\t"
-                    if node.tag == W + "tab"
-                    else "\n"
-                    for node in paragraph.iter()
-                    if node.tag in {W + "t", W + "delText", W + "tab", W + "br", W + "cr"}
-                )
+            for index, paragraph in enumerate(root.iter(W + "p")):
+                text = _docx_paragraph_text(paragraph)
                 if text:
-                    result.add(text, (), settings)
+                    result.add(text, (name, index), settings)
     return result
 
 
@@ -346,19 +341,65 @@ def _write_pdf_mask(page, rectangle, replacement: str):
     page.draw_rect(rectangle, color=None, fill=(0, 0, 0), overlay=True)
 
 
+def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: list[str]):
+    """Edit existing Word paragraphs in place so tables, styles and section layout survive.
+
+    A replacement may cross Word runs. The first text run receives the replacement
+    and all remaining textual runs in that paragraph are cleared. This intentionally
+    favours preservation of document structure over character-level run styling.
+    """
+    replacements = {segment.location: value for segment, value in zip(extracted.segments, masked_segments, strict=True)}
+    stream = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as target:
+        parts = {location[0] for location in replacements}
+        for member in source.infolist():
+            content = source.read(member.filename)
+            if member.filename in parts:
+                root = ElementTree.fromstring(content)
+                for index, paragraph in enumerate(root.iter(W + "p")):
+                    replacement = replacements.get((member.filename, index))
+                    if replacement is not None:
+                        _replace_docx_paragraph_text(paragraph, replacement)
+                content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif member.filename in {"docProps/core.xml", "docProps/custom.xml"}:
+                root = ElementTree.fromstring(content)
+                for node in root.iter():
+                    if node.text:
+                        node.text = ""
+                content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+            target.writestr(member, content)
+    return stream.getvalue()
+
+
+def _docx_paragraph_text(paragraph):
+    return "".join(
+        (node.text or "") if node.tag in DOCX_TEXT_NODES else "\t" if node.tag == W + "tab" else "\n"
+        for node in paragraph.iter()
+        if node.tag in DOCX_TEXT_NODES | DOCX_BREAK_NODES
+    )
+
+
+def _replace_docx_paragraph_text(paragraph, replacement: str):
+    text_nodes = [node for node in paragraph.iter() if node.tag in DOCX_TEXT_NODES]
+    if not text_nodes:
+        if replacement:
+            raise ServiceError("docx_text_location_not_found")
+        return
+    first, *rest = text_nodes
+    # Deleted text must not retain its deleted marker after becoming a replacement.
+    first.tag = W + "t"
+    first.text = replacement
+    if replacement[:1].isspace() or replacement[-1:].isspace():
+        first.set(XML_SPACE, "preserve")
+    else:
+        first.attrib.pop(XML_SPACE, None)
+    for node in rest:
+        node.text = ""
+
+
 def export_document(extracted: Extracted, masked_segments: list[str], text: str, settings: Settings):
     stream = io.BytesIO()
-    if extracted.kind == "docx":
-        from docx import Document
-
-        document = Document()
-        document.core_properties.author = ""
-        document.core_properties.last_modified_by = ""
-        for part in masked_segments:
-            document.add_paragraph(part)
-        document.save(stream)
-        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    elif extracted.kind == "xlsx":
+    if extracted.kind == "xlsx":
         from openpyxl import Workbook
 
         workbook = Workbook()
@@ -423,6 +464,12 @@ def process_document(
                 export_pdf_with_layout(data, extracted, findings, masker),
                 "application/pdf",
                 "pdf",
+            )
+        elif kind == "docx":
+            output, mime, extension = (
+                export_docx_with_layout(data, extracted, masked_segments),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
             )
         else:
             output, mime, extension = export_document(

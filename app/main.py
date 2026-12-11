@@ -280,6 +280,10 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     def add_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
         return session_service(request).store.add_terms(session_id, payload.user_id, payload.terms)
 
+    @application.delete("/v1/sessions/{session_id}/organizations")
+    def remove_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
+        return session_service(request).store.remove_terms(session_id, payload.user_id, payload.terms)
+
     @application.post("/v1/sessions/{session_id}/finalize", status_code=202)
     def finalize_session(request: Request, session_id: str, payload: SessionActionRequest):
         service = session_service(request)

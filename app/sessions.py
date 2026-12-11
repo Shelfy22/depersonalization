@@ -196,6 +196,17 @@ class SessionStore:
             self._insert_terms(cursor, row["session_id"], terms, "manual")
             return self._public(cursor, row)
 
+    def remove_terms(self, session_id: str, user_id: str, terms: list[str]):
+        """Remove false organization candidates before the employee confirms review."""
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review"})
+            for value in _unique_terms(terms):
+                cursor.execute(
+                    "DELETE FROM anon_session_organizations WHERE session_id = %s AND term_digest = %s",
+                    (row["session_id"], self.cipher.digest("organization", value.casefold())),
+                )
+            return self._public(cursor, row)
+
     def get_public(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, _VISIBLE_STATES)

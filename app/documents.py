@@ -394,9 +394,9 @@ def _union_rectangles(first, second):
 
 def _write_pdf_mask(page, rectangle, replacement: str):
     """Write reversible organization tokens; never silently replace them with a black box."""
-    font_size = min(8.0, max(2.0, rectangle.height * 0.72))
-    is_organization = replacement.startswith("[ORG_")
-    while font_size >= 2.0:
+    font_size = min(8.0, max(4.0, rectangle.height * 0.72))
+    is_organization = replacement.startswith(("[ORG_", "[O_"))
+    while font_size >= 4.0:
         result = page.insert_textbox(
             rectangle,
             replacement,
@@ -415,7 +415,7 @@ def _write_pdf_mask(page, rectangle, replacement: str):
         rectangle,
         "[PII]",
         fontname="helv",
-        fontsize=2.0,
+        fontsize=3.0,
         color=(0, 0, 0),
         align=0,
         overlay=True,

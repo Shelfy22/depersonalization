@@ -64,7 +64,7 @@ def test_unreviewed_organization_falls_back_to_irreversible_mask():
 
 def test_organization_tokens_are_opaque_and_nonsequential():
     first, second = _new_token(), _new_token()
-    assert first.startswith("[ORG_") and first.endswith("]")
+    assert first.startswith("[O_") and first.endswith("]")
     assert first != second
 
 

@@ -598,9 +598,10 @@ def _unique_terms(values: list[str]):
 
 
 def _new_token():
-    # Short enough for ordinary PDF table cells while remaining unpredictable.
-    # Tokens are still scoped to the encrypted report session.
-    return f"[ORG_{secrets.token_urlsafe(6)}]"
+    # A token is not an authorization credential: restoration additionally
+    # requires the session owner. 32 bits keeps collision probability negligible
+    # for one report while fitting ordinary PDF table cells at a readable size.
+    return f"[O_{secrets.token_urlsafe(4)}]"
 
 
 _VISIBLE_STATES = {"detecting", "review", "finalizing", "awaiting_llm", "failed"}

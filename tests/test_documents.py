@@ -9,6 +9,7 @@ from app.documents import export_pdf_with_layout, extract, process_document
 from app.engine import Masker
 from app.errors import ServiceError
 from app.schemas import DocumentOptions, Finding
+from app.sessions import OrganizationMasker
 
 
 def test_docx_split_runs_tables_headers_and_hidden_metadata(engine):
@@ -186,6 +187,51 @@ def test_pdf_redacts_only_the_detected_repeated_occurrence(engine):
         text = cleaned[0].get_text()
     assert text.count(value) == 1
     assert "[EMAIL_1]" in text
+
+
+def test_pdf_writes_reversible_organization_token(engine):
+    fitz = pytest.importorskip("pymupdf")
+    original = fitz.open()
+    page = original.new_page()
+    page.insert_text((50, 50), "Company Test")
+    data = original.tobytes()
+    extracted = extract(data, "pdf", engine.settings)
+    source = "\n".join(segment.text for segment in extracted.segments)
+    finding = Finding(
+        start=source.index("Company Test"),
+        end=source.index("Company Test") + len("Company Test"),
+        entity_type="ORGANIZATION",
+        score=1,
+        sources=["test"],
+    )
+    output = export_pdf_with_layout(
+        data,
+        extracted,
+        [finding],
+        OrganizationMasker({"company test": "[ORG_A1B2C3D4]"}),
+    )
+    with fitz.open(stream=output, filetype="pdf") as cleaned:
+        text = cleaned[0].get_text()
+    assert "Company Test" not in text
+    assert "[ORG_A1B2C3D4]" in text
+
+
+def test_pdf_business_code_column_preserves_repeated_values(engine):
+    fitz = pytest.importorskip("pymupdf")
+    original = fitz.open()
+    page = original.new_page()
+    page.insert_text((50, 50), "Code")
+    page.insert_text((150, 50), "Player")
+    page.insert_text((250, 50), "Category")
+    page.insert_text((50, 75), "7707083893")
+    page.insert_text((50, 105), "Repeated: 7707083893")
+    output, report = process_document(
+        original.tobytes(), "pdf", DocumentOptions(profile="rules", output="document"), engine
+    )
+    with fitz.open(stream=output, filetype="pdf") as cleaned:
+        text = cleaned[0].get_text()
+    assert text.count("7707083893") == 2
+    assert "INN" not in report["counts"]
 
 
 def test_pdf_redacts_every_detected_repeated_medical_value(engine):

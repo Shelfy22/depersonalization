@@ -25,6 +25,7 @@ class Segment:
     location: tuple = ()
     field_name: str | None = None
     is_table_header: bool = False
+    business_codes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -33,12 +34,21 @@ class Extracted:
     segments: list[Segment] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
-    def add(self, text, location, settings, *, field_name: str | None = None, is_table_header: bool = False):
+    def add(
+        self,
+        text,
+        location,
+        settings,
+        *,
+        field_name: str | None = None,
+        is_table_header: bool = False,
+        business_codes: set[str] | None = None,
+    ):
         # Limit while reading rather than after joining a potentially huge document.
         if len(text) + getattr(self, "_chars", 0) + 1 > settings.max_document_chars:
             raise ServiceError("document_text_limit_exceeded", 413)
         self._chars = len(text) + getattr(self, "_chars", 0) + 1
-        self.segments.append(Segment(text, location, field_name, is_table_header))
+        self.segments.append(Segment(text, location, field_name, is_table_header, business_codes or set()))
 
 
 def check_zip(data: bytes, settings: Settings):
@@ -187,10 +197,10 @@ def extract_pdf(data: bytes, settings: Settings):
         for page in document:
             if page.get_images(full=True):
                 raise ServiceError("pdf_images_require_ocr_pipeline")
-            text, _ = _pdf_word_spans(page)
+            text, word_spans = _pdf_word_spans(page)
             if not text.strip():
                 raise ServiceError("pdf_empty_or_scanned_page_requires_ocr")
-            result.add(text, (page.number,), settings)
+            result.add(text, (page.number,), settings, business_codes=_pdf_business_codes(word_spans))
     return result
 
 
@@ -255,10 +265,14 @@ def export_pdf_with_layout(data: bytes, extracted: Extracted, findings, masker: 
                 if not segment.text[start:end].strip():
                     continue
                 replacement = masker.replacement("\n".join(s.text for s in extracted.segments), finding)
-                for rectangle, words in _pdf_rectangles_for_span(page, segment.text, start, end):
+                rectangles = _pdf_rectangles_for_span(page, segment.text, start, end)
+                label_rectangle = None
+                for rectangle, words in rectangles:
                     page.add_redact_annot(rectangle, fill=(1, 1, 1), cross_out=False)
-                    labels.append((rectangle, replacement))
+                    label_rectangle = _union_rectangles(label_rectangle, rectangle)
                     verification_regions.extend((page.number, rectangle, word) for word in words)
+                if label_rectangle is not None:
+                    labels.append((label_rectangle, replacement))
             if labels and not page.apply_redactions(images=0, graphics=0, text=0):
                 raise ServiceError("pdf_redaction_failed")
             for rectangle, replacement in labels:
@@ -336,7 +350,10 @@ def _pdf_word_spans(page):
     for x0, y0, x1, y1, word, block, line, _ in page.get_text("words", sort=True):
         block_line = (block, line)
         if previous_block_line is not None:
-            separator = " " if block_line == previous_block_line else "\n"
+            # A change of rendered line inside one PDF block is usually a soft
+            # wrap. NER needs the logical sentence/cell, not two fragments such
+            # as ``Розничные`` and ``магазины``. Separate actual blocks instead.
+            separator = " " if block == previous_block_line[0] else "\n"
             pieces.append(separator)
             cursor += len(separator)
         start = cursor
@@ -347,13 +364,42 @@ def _pdf_word_spans(page):
     return "".join(pieces), spans
 
 
+def _pdf_business_codes(word_spans) -> set[str]:
+    """Find ten/twelve digit values beneath a tabular ``Код`` header on one page."""
+    rows = {}
+    for _, _, coords, _, _, word in word_spans:
+        key = round(coords[1] / 3) * 3
+        rows.setdefault(key, []).append((coords, word))
+    codes = set()
+    for items in rows.values():
+        words = {word.casefold() for _, word in items}
+        header = next((coords for coords, word in items if word.casefold() in {"код", "code"}), None)
+        if header is None or not words & {"регион", "region", "территория", "territory", "игрок", "player", "цкг", "category"}:
+            continue
+        next_columns = sorted(coords[0] for coords, _ in items if coords[0] > header[0] + 1)
+        right_edge = next_columns[0] if next_columns else float("inf")
+        for _, _, coords, _, _, word in word_spans:
+            value = _digits(word)
+            if coords[1] > header[3] and header[0] - 4 <= coords[0] < right_edge - 2 and len(value) in {10, 12}:
+                codes.add(value)
+    return codes
+
+
+def _union_rectangles(first, second):
+    if first is None:
+        return second
+    first.include_rect(second)
+    return first
+
+
 def _write_pdf_mask(page, rectangle, replacement: str):
-    """Use the compact marker if the typed placeholder cannot fit its original cell."""
-    font_size = max(4.0, min(8.0, rectangle.height * 0.72))
-    for label in (replacement, "[PII]"):
+    """Write reversible organization tokens; never silently replace them with a black box."""
+    font_size = min(8.0, max(2.0, rectangle.height * 0.72))
+    is_organization = replacement.startswith("[ORG_")
+    while font_size >= 2.0:
         result = page.insert_textbox(
             rectangle,
-            label,
+            replacement,
             fontname="helv",
             fontsize=font_size,
             color=(0, 0, 0),
@@ -362,6 +408,20 @@ def _write_pdf_mask(page, rectangle, replacement: str):
         )
         if result >= 0:
             return
+        font_size -= 0.5
+    if is_organization:
+        raise ServiceError("pdf_organization_token_does_not_fit")
+    result = page.insert_textbox(
+        rectangle,
+        "[PII]",
+        fontname="helv",
+        fontsize=2.0,
+        color=(0, 0, 0),
+        align=0,
+        overlay=True,
+    )
+    if result >= 0:
+        return
     # The original text was physically removed even if there is no room for a label.
     page.draw_rect(rectangle, color=None, fill=(0, 0, 0), overlay=True)
 
@@ -493,6 +553,7 @@ def filter_document_context_findings(extracted: Extracted, findings):
         and _normalize_field_name(segment.field_name) in _BUSINESS_CODE_HEADERS
         and _digits(segment.text)
     }
+    business_codes.update(code for _, _, segment in ranges for code in segment.business_codes)
     kept = []
     for finding in findings:
         segment = next(

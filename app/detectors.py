@@ -13,6 +13,7 @@ from app.rules import (
     is_business_person_field,
     is_geolocation_context,
     is_job_context,
+    is_organization_candidate,
     is_phone_context,
     is_workplace_context,
     valid_iin,
@@ -168,6 +169,8 @@ def usable_model_span(kind: str | None, value: str, text: str = "", start: int =
         return is_workplace_context(text, start)
     if kind == "GEOLOCATION":
         return is_geolocation_context(text, start, end, value)
+    if kind == "ORGANIZATION":
+        return is_organization_candidate(text, start, value)
     return bool(compact)
 
 

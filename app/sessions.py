@@ -598,7 +598,9 @@ def _unique_terms(values: list[str]):
 
 
 def _new_token():
-    return f"[ORG_{secrets.token_hex(8).upper()}]"
+    # Short enough for ordinary PDF table cells while remaining unpredictable.
+    # Tokens are still scoped to the encrypted report session.
+    return f"[ORG_{secrets.token_hex(4).upper()}]"
 
 
 _VISIBLE_STATES = {"detecting", "review", "finalizing", "awaiting_llm", "failed"}

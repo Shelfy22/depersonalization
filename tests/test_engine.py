@@ -202,6 +202,14 @@ def test_model_semantic_labels_need_an_explicit_personal_context():
     assert usable_model_span("GEOLOCATION", "55.751244, 37.618423")
 
 
+def test_model_organization_rejects_business_categories_and_keeps_company_names():
+    assert not usable_model_span("ORGANIZATION", "ЦКГ «Розничные магазины»")
+    context = "Дивизион: ИСиК"
+    assert not usable_model_span("ORGANIZATION", "ИСиК", context, context.index("ИСиК"), len(context))
+    assert not usable_model_span("ORGANIZATION", "Республика Башкортостан, ТОРК Самара")
+    assert usable_model_span("ORGANIZATION", "Русский Свет")
+
+
 def test_models_never_fall_back_to_rules(engine):
     with pytest.raises(ServiceError, match="rubert_not_enabled"):
         engine.anonymize("Иванов", Options(profile="rubert"))

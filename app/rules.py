@@ -92,6 +92,10 @@ BUSINESS_AMOUNT_CONTEXT = re.compile(r"(?:\d\s*)?кв(?:артал)?\d*|пока
 ADDRESS_CONTEXT = re.compile(r"адрес\w*\s+(?:проживани\w*|регистраци\w*)|место\s+проживани\w*|проживает\w*\s+по\s+адрес", re.IGNORECASE)
 ADDRESS_COMPONENT = re.compile(r"\b(?:ул\.?|улиц\w*|просп\w*|переул\w*|шосс\w*|дом|д\.|квартир\w*|кв\.?|корп\w*|строен\w*|индекс)\b|\b\d{5,6}\b", re.IGNORECASE)
 BUSINESS_PERSON_FIELD = re.compile(r"(?:игрок|цкг|категори[яи]|территори[яи]|дивизион)\s*[:—-]?\s*$", re.IGNORECASE)
+BUSINESS_CODE_CONTEXT = re.compile(r"(?:бизнес[- ]?)?код(?:\s+(?:объекта|игрока|записи))?\s*[:№=—-]?\s*$", re.IGNORECASE)
+BUSINESS_ORGANIZATION_FIELD = re.compile(
+    r"(?:цкг|категори[яи]|территори[яи]|регион|дивизион)\s*[:=—\-«\"]?\s*$", re.IGNORECASE
+)
 PHONE_CONTEXT = re.compile(r"(?:тел(?:ефон)?|моб(?:ильн\w*)?|контакт)\s*[:=—-]?\s*$", re.IGNORECASE)
 BIRTH_PLACE_CONTEXT = re.compile(r"(?:место\s+рождения|родил[а-яё]*\s+в)\s*[:=—-]?", re.IGNORECASE)
 JOB_CONTEXT = re.compile(r"(?:должност[ьи]|работает\s+в\s+должности|назначен[а-яё]*\s+на)\s*[:=—-]?", re.IGNORECASE)
@@ -114,6 +118,22 @@ def is_address_context(text: str, start: int, end: int, value: str) -> bool:
 
 def is_business_person_field(text: str, start: int) -> bool:
     return bool(BUSINESS_PERSON_FIELD.search(text[max(0, start - 80) : start]))
+
+
+def is_business_code_context(text: str, start: int) -> bool:
+    return bool(BUSINESS_CODE_CONTEXT.search(text[max(0, start - 100) : start]))
+
+
+def is_organization_candidate(text: str, start: int, value: str) -> bool:
+    """Reject business categories and locations that a generic NER calls a company."""
+    normalized = " ".join(value.casefold().split())
+    if normalized in {"цкг", "организация", "организаций", "магазины"}:
+        return False
+    if normalized.startswith("цкг "):
+        return False
+    if normalized.startswith("республика ") and "торк" in normalized:
+        return False
+    return len(normalized) >= 3 and not BUSINESS_ORGANIZATION_FIELD.search(text[max(0, start - 120) : start])
 
 
 def is_phone_context(text: str, start: int) -> bool:
@@ -256,6 +276,8 @@ class RussianRulesRecognizer(EntityRecognizer):
             for match in pattern.finditer(text):
                 value = match.group(rule.group)
                 context = text[max(0, match.start() - rule.context_window) : match.start()]
+                if rule.kind in {"INN", "IIN"} and is_business_code_context(text, match.start(rule.group)):
+                    continue
                 contextual = bool(rule.context and re.search(rule.context, context, re.IGNORECASE))
                 valid = rule.validator(value) if rule.validator else not rule.context
                 if not valid and not contextual:

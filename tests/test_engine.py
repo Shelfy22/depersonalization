@@ -192,6 +192,16 @@ def test_model_identifiers_do_not_mask_business_codes_or_amount_fragments():
     assert usable_model_span("INN", "7707083893")
 
 
+def test_model_semantic_labels_need_an_explicit_personal_context():
+    assert not usable_model_span("EMAIL", "e-mail")
+    assert not usable_model_span("EMPLOYEE_ID", "ИНН")
+    assert not usable_model_span("BIRTH_PLACE", "Республика Татарстан", "Регион: Республика Татарстан", 8, 29)
+    assert not usable_model_span("GEOLOCATION", "Территория")
+    assert not usable_model_span("JOB_TITLE", "Руководитель отдела")
+    assert usable_model_span("JOB_TITLE", "Руководитель отдела", "Должность: Руководитель отдела", 11, 31)
+    assert usable_model_span("GEOLOCATION", "55.751244, 37.618423")
+
+
 def test_models_never_fall_back_to_rules(engine):
     with pytest.raises(ServiceError, match="rubert_not_enabled"):
         engine.anonymize("Иванов", Options(profile="rubert"))

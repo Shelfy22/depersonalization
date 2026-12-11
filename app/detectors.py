@@ -8,8 +8,13 @@ from app.config import Settings
 from app.errors import ServiceError
 from app.rules import (
     is_address_context,
+    is_birth_place_context,
     is_business_amount_context,
     is_business_person_field,
+    is_geolocation_context,
+    is_job_context,
+    is_phone_context,
+    is_workplace_context,
     valid_iin,
     valid_inn,
 )
@@ -144,11 +149,25 @@ def usable_model_span(kind: str | None, value: str, text: str = "", start: int =
         return bool(compact) and not is_business_amount_context(text, start, end)
     if kind == "PHONE":
         phone_digits = re.sub(r"\D", "", value)
-        return len(phone_digits) in {10, 11} and (len(phone_digits) == 10 or phone_digits[0] in {"7", "8"})
+        return len(phone_digits) == 11 and phone_digits[0] in {"7", "8"} or (
+            len(phone_digits) == 10 and is_phone_context(text, start)
+        )
     if kind == "INN":
         return valid_inn(value)
     if kind == "IIN":
         return valid_iin(value)
+    if kind == "EMAIL":
+        return bool(re.fullmatch(r"[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,5}", value))
+    if kind == "EMPLOYEE_ID":
+        return bool(re.fullmatch(r"[A-Za-zА-Яа-яЁё]{2,12}[-_/]\d{2,8}(?:[-_/]\d{2,12}){1,4}", value))
+    if kind == "BIRTH_PLACE":
+        return is_birth_place_context(text, start)
+    if kind == "JOB_TITLE":
+        return is_job_context(text, start)
+    if kind == "WORKPLACE":
+        return is_workplace_context(text, start)
+    if kind == "GEOLOCATION":
+        return is_geolocation_context(text, start, end, value)
     return bool(compact)
 
 

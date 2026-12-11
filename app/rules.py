@@ -92,6 +92,11 @@ BUSINESS_AMOUNT_CONTEXT = re.compile(r"(?:\d\s*)?кв(?:артал)?\d*|пока
 ADDRESS_CONTEXT = re.compile(r"адрес\w*\s+(?:проживани\w*|регистраци\w*)|место\s+проживани\w*|проживает\w*\s+по\s+адрес", re.IGNORECASE)
 ADDRESS_COMPONENT = re.compile(r"\b(?:ул\.?|улиц\w*|просп\w*|переул\w*|шосс\w*|дом|д\.|квартир\w*|кв\.?|корп\w*|строен\w*|индекс)\b|\b\d{5,6}\b", re.IGNORECASE)
 BUSINESS_PERSON_FIELD = re.compile(r"(?:игрок|цкг|категори[яи]|территори[яи]|дивизион)\s*[:—-]?\s*$", re.IGNORECASE)
+PHONE_CONTEXT = re.compile(r"(?:тел(?:ефон)?|моб(?:ильн\w*)?|контакт)\s*[:=—-]?\s*$", re.IGNORECASE)
+BIRTH_PLACE_CONTEXT = re.compile(r"(?:место\s+рождения|родил[а-яё]*\s+в)\s*[:=—-]?", re.IGNORECASE)
+JOB_CONTEXT = re.compile(r"(?:должност[ьи]|работает\s+в\s+должности|назначен[а-яё]*\s+на)\s*[:=—-]?", re.IGNORECASE)
+WORKPLACE_CONTEXT = re.compile(r"(?:место\s+работы|работает\s+в|трудится\s+в)\s*[:=—-]?", re.IGNORECASE)
+GEOLOCATION_CONTEXT = re.compile(r"(?:геолокаци\w*|координат\w*|местоположени\w*)\s*[:=—-]?", re.IGNORECASE)
 
 
 def local_context(text: str, start: int, end: int, radius: int = 120) -> str:
@@ -109,6 +114,27 @@ def is_address_context(text: str, start: int, end: int, value: str) -> bool:
 
 def is_business_person_field(text: str, start: int) -> bool:
     return bool(BUSINESS_PERSON_FIELD.search(text[max(0, start - 80) : start]))
+
+
+def is_phone_context(text: str, start: int) -> bool:
+    return bool(PHONE_CONTEXT.search(text[max(0, start - 80) : start]))
+
+
+def is_birth_place_context(text: str, start: int) -> bool:
+    return bool(BIRTH_PLACE_CONTEXT.search(text[max(0, start - 120) : start]))
+
+
+def is_job_context(text: str, start: int) -> bool:
+    return bool(JOB_CONTEXT.search(text[max(0, start - 120) : start]))
+
+
+def is_workplace_context(text: str, start: int) -> bool:
+    return bool(WORKPLACE_CONTEXT.search(text[max(0, start - 120) : start]))
+
+
+def is_geolocation_context(text: str, start: int, end: int, value: str) -> bool:
+    coordinates = re.fullmatch(r"\s*-?\d{1,2}\.\d{3,8}\s*[,;]\s*-?\d{1,3}\.\d{3,8}\s*", value)
+    return bool(coordinates or GEOLOCATION_CONTEXT.search(local_context(text, start, end)))
 
 
 RULES = [

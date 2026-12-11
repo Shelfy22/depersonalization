@@ -125,6 +125,12 @@ class SessionStore:
                         PRIMARY KEY (session_id, term_digest),
                         UNIQUE (session_id, token)
                     );
+                    CREATE TABLE IF NOT EXISTS anon_session_organization_exclusions (
+                        session_id UUID NOT NULL REFERENCES anon_report_sessions(session_id) ON DELETE CASCADE,
+                        term_digest BYTEA NOT NULL,
+                        term_ciphertext BYTEA NOT NULL,
+                        PRIMARY KEY (session_id, term_digest)
+                    );
                     CREATE INDEX IF NOT EXISTS anon_report_sessions_expiry
                         ON anon_report_sessions (expires_at);
                     CREATE TABLE IF NOT EXISTS anon_session_download_tokens (
@@ -190,9 +196,25 @@ class SessionStore:
                 (session_id, digest, self.cipher.encrypt(value, f"organization:{session_id}:{digest.hex()}"), source),
             )
 
+    def _insert_exclusions(self, cursor, session_id: uuid.UUID | str, terms: list[str]):
+        for value in _unique_terms(terms):
+            digest = self.cipher.digest("organization", value.casefold())
+            cursor.execute(
+                """
+                INSERT INTO anon_session_organization_exclusions (session_id, term_digest, term_ciphertext)
+                VALUES (%s, %s, %s) ON CONFLICT (session_id, term_digest) DO NOTHING
+                """,
+                (session_id, digest, self.cipher.encrypt(value, f"organization-exclusion:{session_id}:{digest.hex()}")),
+            )
+
     def add_terms(self, session_id: str, user_id: str, terms: list[str]):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, {"review"})
+            for value in _unique_terms(terms):
+                cursor.execute(
+                    "DELETE FROM anon_session_organization_exclusions WHERE session_id = %s AND term_digest = %s",
+                    (row["session_id"], self.cipher.digest("organization", value.casefold())),
+                )
             self._insert_terms(cursor, row["session_id"], terms, "manual")
             return self._public(cursor, row)
 
@@ -205,6 +227,7 @@ class SessionStore:
                     "DELETE FROM anon_session_organizations WHERE session_id = %s AND term_digest = %s",
                     (row["session_id"], self.cipher.digest("organization", value.casefold())),
                 )
+            self._insert_exclusions(cursor, row["session_id"], terms)
             return self._public(cursor, row)
 
     def get_public(self, session_id: str, user_id: str):
@@ -254,7 +277,11 @@ class SessionStore:
     def get_for_finalization(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._internal(cursor, session_id, {"finalizing"})
-            return self._decode_row(cursor, row), self._terms(cursor, row["session_id"])
+            return (
+                self._decode_row(cursor, row),
+                self._terms(cursor, row["session_id"]),
+                self._excluded_terms(cursor, row["session_id"]),
+            )
 
     def revert_finalization(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
@@ -424,6 +451,18 @@ class SessionStore:
             for item in cursor.fetchall()
         ]
 
+    def _excluded_terms(self, cursor, session_id):
+        cursor.execute(
+            "SELECT term_digest, term_ciphertext FROM anon_session_organization_exclusions WHERE session_id = %s",
+            (session_id,),
+        )
+        return [
+            self.cipher.decrypt(
+                item["term_ciphertext"], f"organization-exclusion:{session_id}:{bytes(item['term_digest']).hex()}"
+            ).decode("utf-8")
+            for item in cursor.fetchall()
+        ]
+
     def _save_tokens(self, cursor, session_id, token_map: dict[str, str]):
         for term, token in token_map.items():
             digest = self.cipher.digest("organization", term.casefold())
@@ -472,7 +511,7 @@ class OrganizationSessionService:
         return self.store.claim_finalization(session_id, user_id)
 
     def finalize(self, session_id: str):
-        session, entries = self.store.get_for_finalization(session_id)
+        session, entries, exclusions = self.store.get_for_finalization(session_id)
         terms = [item["term"] for item in entries]
         tokens = {term.casefold(): _new_token() for term in terms}
         masker = OrganizationMasker(tokens, session["options"].mode)
@@ -484,6 +523,7 @@ class OrganizationSessionService:
                 self.engine,
                 masker=masker,
                 organization_terms=terms,
+                excluded_terms=exclusions,
             )
         self.store.save_result(
             session_id,

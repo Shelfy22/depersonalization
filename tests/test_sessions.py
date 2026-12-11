@@ -36,6 +36,25 @@ def test_reviewed_organization_wins_over_overlapping_model_finding(engine, monke
     assert [(item.entity_type, item.start, item.end) for item in findings] == [("ORGANIZATION", 0, 4)]
 
 
+def test_excluded_organization_is_not_replaced_by_a_generic_model_mask(engine, monkeypatch):
+    text = "Розничные магазины"
+
+    class GenericModel:
+        name = "generic-model"
+
+        @staticmethod
+        def analyze_custom(value, entities, labels):
+            return [type("Result", (), {"start": 0, "end": len(value), "entity_type": "ORGANIZATION", "score": 0.9})()]
+
+    monkeypatch.setattr(engine, "gliner", GenericModel())
+    findings = engine.detect(
+        text,
+        Options(profile="gliner", entities=[EntityType.ORGANIZATION]),
+        excluded_terms=["Розничные магазины"],
+    )
+    assert findings == []
+
+
 def test_unreviewed_organization_falls_back_to_irreversible_mask():
     text = "ООО Альфа"
     masker = OrganizationMasker({})

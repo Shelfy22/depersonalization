@@ -104,7 +104,13 @@ class DetectionEngine:
             raise ServiceError("custom_labels_require_gliner")
         return profile
 
-    def detect(self, text: str, options: Options, organization_terms: list[str] | None = None):
+    def detect(
+        self,
+        text: str,
+        options: Options,
+        organization_terms: list[str] | None = None,
+        excluded_terms: list[str] | None = None,
+    ):
         profile = self.resolve(options)
         entities = [str(e) for e in options.entities]
         findings = []
@@ -137,6 +143,24 @@ class DetectionEngine:
                 Finding(start=m.start(), end=m.end(), entity_type=entity_type, score=1, sources=["dictionary"])
                 for m in pattern.finditer(text)
             )
+        # A reviewer may reject a false organization candidate such as a business
+        # category. Keep that decision throughout finalization: model and generic
+        # dictionary guesses must not turn it into another irreversible token.
+        # Explicit deterministic rules remain available because they are an
+        # independent reason to treat a value as PII.
+        exclusions = []
+        for value in excluded_terms or []:
+            exclusions.extend(
+                (match.start(), match.end())
+                for match in re.finditer(re.escape(value), text, re.IGNORECASE)
+            )
+        if exclusions:
+            findings = [
+                finding
+                for finding in findings
+                if self.rules.name in finding.sources
+                or not any(finding.start < end and start < finding.end for start, end in exclusions)
+            ]
         # Session review terms are deliberately kept separate from caller-provided
         # generic dictionaries: only these exact terms are eligible for reversible
         # ORGANIZATION tokenization.

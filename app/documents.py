@@ -23,6 +23,8 @@ DOCX_BREAK_NODES = {W + "tab", W + "br", W + "cr"}
 class Segment:
     text: str
     location: tuple = ()
+    field_name: str | None = None
+    is_table_header: bool = False
 
 
 @dataclass
@@ -31,12 +33,12 @@ class Extracted:
     segments: list[Segment] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
-    def add(self, text, location, settings):
+    def add(self, text, location, settings, *, field_name: str | None = None, is_table_header: bool = False):
         # Limit while reading rather than after joining a potentially huge document.
         if len(text) + getattr(self, "_chars", 0) + 1 > settings.max_document_chars:
             raise ServiceError("document_text_limit_exceeded", 413)
         self._chars = len(text) + getattr(self, "_chars", 0) + 1
-        self.segments.append(Segment(text, location))
+        self.segments.append(Segment(text, location, field_name, is_table_header))
 
 
 def check_zip(data: bytes, settings: Settings):
@@ -55,7 +57,10 @@ def check_zip(data: bytes, settings: Settings):
 
 
 def extract_docx(data: bytes, settings: Settings):
-    result = Extracted("docx", warnings=["docx_layout_preserved_with_run_level_replacement"])
+    result = Extracted(
+        "docx",
+        warnings=["docx_layout_preserved_with_run_level_replacement", "docx_thumbnail_removed"],
+    )
     with check_zip(data, settings) as archive:
         names = archive.namelist()
         if "word/document.xml" not in names:
@@ -75,10 +80,18 @@ def extract_docx(data: bytes, settings: Settings):
                 for node in root.iter()
             ):
                 raise ServiceError("unsupported_office_content")
+            table_context = _docx_table_context(root)
             for index, paragraph in enumerate(root.iter(W + "p")):
                 text = _docx_paragraph_text(paragraph)
                 if text:
-                    result.add(text, (name, index), settings)
+                    field_name, is_table_header = table_context.get(id(paragraph), (None, False))
+                    result.add(
+                        text,
+                        (name, index),
+                        settings,
+                        field_name=field_name,
+                        is_table_header=is_table_header,
+                    )
     return result
 
 
@@ -111,6 +124,12 @@ def extract_xlsx(data: bytes, settings: Settings):
             # Declared dimensions are attacker controlled; never iterate a full XFD x 1M sheet.
             if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
                 raise ServiceError("workbook_cell_limit_exceeded", 413)
+            header_row = _xlsx_header_row(sheet)
+            headers = {
+                cell.column: str(cell.value).strip()
+                for cell in sheet[header_row]
+                if cell.value is not None and str(cell.value).strip()
+            } if header_row else {}
             for row in sheet.iter_rows():
                 for cell in row:
                     visited += 1
@@ -127,7 +146,13 @@ def extract_xlsx(data: bytes, settings: Settings):
                     else:
                         value = cell.value
                     if value is not None:
-                        result.add(str(value), (sheet_index, cell.row, cell.column), settings)
+                        result.add(
+                            str(value),
+                            (sheet_index, cell.row, cell.column),
+                            settings,
+                            field_name=headers.get(cell.column),
+                            is_table_header=cell.row == header_row,
+                        )
         if has_formulas:
             result.warnings.append("formulas_replaced_with_cached_values")
     finally:
@@ -352,7 +377,12 @@ def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: 
     stream = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as target:
         parts = {location[0] for location in replacements}
+        removed_thumbnails = {member.filename for member in source.infolist() if member.filename.startswith("docProps/thumbnail.")}
         for member in source.infolist():
+            # Office previews can be a screenshot of the original first page.
+            # Never keep it after text anonymization.
+            if member.filename.startswith("docProps/thumbnail."):
+                continue
             content = source.read(member.filename)
             if member.filename in parts:
                 root = ElementTree.fromstring(content)
@@ -367,8 +397,100 @@ def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: 
                     if node.text:
                         node.text = ""
                 content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif member.filename == "_rels/.rels":
+                root = ElementTree.fromstring(content)
+                for node in list(root):
+                    target_name = node.attrib.get("Target", "").lstrip("/")
+                    if target_name in removed_thumbnails:
+                        root.remove(node)
+                content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+            elif member.filename == "[Content_Types].xml":
+                root = ElementTree.fromstring(content)
+                for node in list(root):
+                    part_name = node.attrib.get("PartName", "").lstrip("/")
+                    if part_name in removed_thumbnails:
+                        root.remove(node)
+                content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
             target.writestr(member, content)
     return stream.getvalue()
+
+
+def _docx_table_context(root):
+    """Return paragraph metadata derived from the first row of each Word table."""
+    context = {}
+    for table in root.iter(W + "tbl"):
+        rows = table.findall(W + "tr")
+        if not rows:
+            continue
+        header_cells = rows[0].findall(W + "tc")
+        headers = [_docx_cell_text(cell).strip() for cell in header_cells]
+        has_recognized_header = any(_normalize_field_name(value) in _TABLE_HEADER_NAMES for value in headers)
+        for row_index, row in enumerate(rows):
+            for column, cell in enumerate(row.findall(W + "tc")):
+                field_name = headers[column] if column < len(headers) else None
+                for paragraph in cell.iter(W + "p"):
+                    context.setdefault(id(paragraph), (field_name, has_recognized_header and row_index == 0))
+    return context
+
+
+def _docx_cell_text(cell):
+    return "\n".join(_docx_paragraph_text(paragraph) for paragraph in cell.iter(W + "p"))
+
+
+def _xlsx_header_row(sheet):
+    """Use a conventional early header row without scanning the entire workbook twice."""
+    for row in sheet.iter_rows(min_row=1, max_row=min(sheet.max_row or 0, 20)):
+        values = [str(cell.value).strip().casefold() for cell in row if cell.value is not None]
+        if any(value in {"код", "регион", "территория", "игрок", "цкг"} for value in values):
+            return row[0].row
+    return None
+
+
+_TABLE_HEADER_NAMES = {"код", "code", "код объекта", "код игрока", "id", "регион", "территория", "дивизион", "игрок", "цкг"}
+_BUSINESS_CODE_HEADERS = {"код", "code", "код объекта", "код игрока", "id"}
+_STRUCTURED_IDENTIFIER_TYPES = {
+    "INN",
+    "IIN",
+    "SNILS",
+    "OGRN",
+    "OGRNIP",
+    "PASSPORT",
+    "PHONE",
+    "BANK_ACCOUNT",
+    "BANK_CARD",
+    "EMPLOYEE_ID",
+}
+
+
+def filter_document_context_findings(extracted: Extracted, findings):
+    """Do not interpret table labels or declared business-code columns as PII values."""
+    ranges = []
+    cursor = 0
+    for segment in extracted.segments:
+        end = cursor + len(segment.text)
+        ranges.append((cursor, end, segment))
+        cursor = end + 1
+    kept = []
+    for finding in findings:
+        segment = next(
+            (item for start, end, item in ranges if start <= finding.start and finding.end <= end),
+            None,
+        )
+        if segment and segment.is_table_header:
+            continue
+        if (
+            segment
+            and segment.field_name
+            and _normalize_field_name(segment.field_name) in _BUSINESS_CODE_HEADERS
+            and finding.entity_type in _STRUCTURED_IDENTIFIER_TYPES
+        ):
+            continue
+        kept.append(finding)
+    return kept
+
+
+def _normalize_field_name(value: str) -> str:
+    return " ".join(value.casefold().split())
 
 
 def _docx_paragraph_text(paragraph):
@@ -430,10 +552,17 @@ def process_document(
     *,
     masker: Masker | None = None,
     organization_terms: list[str] | None = None,
+    excluded_terms: list[str] | None = None,
 ):
     extracted = extract(data, kind, engine.settings)
     source = "\n".join(s.text for s in extracted.segments)
-    findings = engine.detect(source, options, organization_terms=organization_terms)
+    findings = engine.detect(
+        source,
+        options,
+        organization_terms=organization_terms,
+        excluded_terms=excluded_terms,
+    )
+    findings = filter_document_context_findings(extracted, findings)
     masker = masker or Masker(options.mode)
     masked_text = masker.apply(source, findings)
     engine.assert_no_residual_structured_identifiers(masked_text, options)

@@ -27,6 +27,7 @@ def test_docx_split_runs_tables_headers_and_hidden_metadata(engine):
     output, report = process_document(stream.getvalue(), "docx", DocumentOptions(output="document"), engine)
     with zipfile.ZipFile(io.BytesIO(output)) as archive:
         content = b"\n".join(archive.read(n) for n in archive.namelist())
+        assert not any(name.startswith("docProps/thumbnail.") for name in archive.namelist())
     for secret in [b"test@example.ru", b"other@example.ru", b"header@example.ru", b"secret-author"]:
         assert secret not in content
     cleaned = Document(io.BytesIO(output))
@@ -34,6 +35,24 @@ def test_docx_split_runs_tables_headers_and_hidden_metadata(engine):
     assert cleaned.tables[0].cell(0, 0).text.startswith("[EMAIL_")
     assert cleaned.paragraphs[0].style.name == "Heading 1"
     assert report["counts"]["EMAIL"] == 3
+
+
+def test_docx_business_code_column_is_not_masked_as_an_inn(engine):
+    document = Document()
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Код"
+    table.cell(0, 1).text = "Игрок"
+    # Valid INN checksum, but this document declares the column to be a business code.
+    table.cell(1, 0).text = "7707083893"
+    table.cell(1, 1).text = "Тестовая компания"
+    stream = io.BytesIO()
+    document.save(stream)
+    output, report = process_document(
+        stream.getvalue(), "docx", DocumentOptions(profile="rules", output="document"), engine
+    )
+    cleaned = Document(io.BytesIO(output))
+    assert cleaned.tables[0].cell(1, 0).text == "7707083893"
+    assert "INN" not in report["counts"]
 
 
 def test_xlsx_hidden_sheets_and_literals(engine):

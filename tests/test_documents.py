@@ -146,16 +146,22 @@ def test_pdf_converts_to_docx_and_removes_sensitive_text(engine):
     original = fitz.open()
     page = original.new_page()
     page.insert_text((50, 50), "Mail: hello@example.ru")
+    page.draw_rect(fitz.Rect(40, 70, 300, 150), color=(0, 0, 0), width=1)
+    page.draw_line((170, 70), (170, 150), color=(0, 0, 0), width=1)
+    page.draw_line((40, 110), (300, 110), color=(0, 0, 0), width=1)
     page.insert_text((50, 95), "invoice@example.ru")
+    page.insert_text((180, 95), "value")
     original.set_metadata({"author": "private-author"})
     original.embfile_add("secret.txt", b"secret attachment")
     output, report = process_document(original.tobytes(), "pdf", DocumentOptions(output="document"), engine)
     text = "\n".join(paragraph.text for paragraph in Document(io.BytesIO(output)).paragraphs)
     assert "hello@example.ru" not in text and "invoice@example.ru" not in text
     assert "[EMAIL_" in text
+    assert len(Document(io.BytesIO(output)).tables) == 1
+    assert Document(io.BytesIO(output)).tables[0].cell(0, 0).text.startswith("[EMAIL_")
     assert report["counts"]["EMAIL"] == 2
     assert report["output_name"] == "anonymized.docx"
-    assert "pdf_converted_to_docx_text_only" in report["warnings"]
+    assert "pdf_converted_to_docx_layout_best_effort" in report["warnings"]
 
 
 def test_pdf_redacts_only_the_detected_repeated_occurrence(engine):

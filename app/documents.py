@@ -5,13 +5,14 @@ import re
 import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import date, datetime
 
 from defusedxml import ElementTree
 
 from app.config import Settings
 from app.engine import DetectionEngine, Masker
 from app.errors import ServiceError
-from app.schemas import DocumentOptions
+from app.schemas import DocumentOptions, Finding
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -51,6 +52,14 @@ class Extracted:
             raise ServiceError("document_text_limit_exceeded", 413)
         self._chars = len(text) + getattr(self, "_chars", 0) + 1
         self.segments.append(Segment(text, location, field_name, is_table_header, business_codes or set()))
+
+
+@dataclass
+class XlsxCellInput:
+    cell: object
+    display: str
+    start: int
+    end: int
 
 
 def check_zip(data: bytes, settings: Settings):
@@ -664,6 +673,205 @@ def export_document(extracted: Extracted, masked_segments: list[str], text: str,
     return stream.getvalue(), mime, extracted.kind
 
 
+_PERSONAL_XLSX_HEADER = re.compile(
+    r"(?:фио|фамил|имя|отчеств|дата\s*рожд|д\.\s*р\.?|инн|иин|снилс|паспорт|телефон|"
+    r"e-?mail|почт|адрес|сч[её]т|карт|водитель|удостоверен|табельн|employee\s*id|"
+    r"страхов|биометр|омс)",
+    re.IGNORECASE,
+)
+
+
+def _xlsx_headers(sheet):
+    header_row = _xlsx_header_row(sheet)
+    if not header_row:
+        return None, {}
+    return (
+        header_row,
+        {
+            cell.column: str(cell.value).strip()
+            for cell in sheet[header_row]
+            if cell.value is not None and str(cell.value).strip()
+        },
+    )
+
+
+def _xlsx_display(value) -> str:
+    if isinstance(value, (datetime, date)):
+        return value.strftime("%d.%m.%Y")
+    return str(value)
+
+
+def _is_xlsx_personal_field(header: str | None) -> bool:
+    return bool(header and _PERSONAL_XLSX_HEADER.search(header))
+
+
+def _xlsx_media_present(data: bytes, settings: Settings) -> bool:
+    with check_zip(data, settings) as archive:
+        return any(
+            name.startswith(("xl/media/", "xl/embeddings/", "xl/drawings/", "xl/charts/")) or "vbaProject" in name
+            for name in archive.namelist()
+        )
+
+
+def _xlsx_inputs(workbook, settings: Settings):
+    entries: list[XlsxCellInput] = []
+    business_codes: set[str] = set()
+    pieces: list[str] = []
+    cursor = 0
+    visited = 0
+    for sheet in workbook.worksheets:
+        if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
+            raise ServiceError("workbook_cell_limit_exceeded", 413)
+        header_row, headers = _xlsx_headers(sheet)
+        for row in sheet.iter_rows():
+            for cell in row:
+                visited += 1
+                if visited > settings.max_cells:
+                    raise ServiceError("workbook_cell_limit_exceeded", 413)
+                if cell.value is None or cell.data_type == "f" or cell.row == header_row:
+                    continue
+                header = headers.get(cell.column)
+                value = cell.value
+                if _normalize_field_name(header or "") in _BUSINESS_CODE_HEADERS:
+                    business_codes.add(_digits(str(value)))
+                    continue
+                # Numeric business metrics must never be handed to NER. Numeric
+                # identifiers are analysed only when their column explicitly says
+                # that it is personal data.
+                if isinstance(value, (int, float)) and not _is_xlsx_personal_field(header):
+                    continue
+                display = _xlsx_display(value)
+                if not display:
+                    continue
+                prefix = f"{header}: " if header else ""
+                start = cursor + len(prefix)
+                end = start + len(display)
+                pieces.extend((prefix, display, "\n\x1e\n"))
+                cursor = end + 3
+                entries.append(XlsxCellInput(cell, display, start, end))
+    source = "".join(pieces)
+    if len(source) > settings.max_document_chars:
+        raise ServiceError("document_text_limit_exceeded", 413)
+    return source, entries, business_codes
+
+
+def _xlsx_findings(workbook, options: DocumentOptions, engine: DetectionEngine, organization_terms, excluded_terms):
+    source, entries, business_codes = _xlsx_inputs(workbook, engine.settings)
+    findings = engine.detect(
+        source,
+        options,
+        organization_terms=organization_terms,
+        excluded_terms=excluded_terms,
+    )
+    findings = [
+        item
+        for item in findings
+        if not (
+            item.entity_type in {"INN", "IIN"} and _digits(source[item.start : item.end]) in business_codes
+        )
+    ]
+    by_cell: dict[int, list[Finding]] = {id(item.cell): [] for item in entries}
+    for item in findings:
+        for entry in entries:
+            if entry.start <= item.start and item.end <= entry.end:
+                by_cell[id(entry.cell)].append(
+                    item.model_copy(update={"start": item.start - entry.start, "end": item.end - entry.start})
+                )
+                break
+    return source, entries, by_cell
+
+
+def detect_xlsx_organizations(data: bytes, options: DocumentOptions, engine: DetectionEngine) -> list[str]:
+    """Find organization candidates per cell, never across adjacent spreadsheet cells."""
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(data), read_only=False, data_only=False, keep_links=False)
+    try:
+        _, entries, by_cell = _xlsx_findings(workbook, options, engine, None, None)
+        terms = []
+        for entry in entries:
+            for finding in by_cell[id(entry.cell)]:
+                if finding.entity_type == "ORGANIZATION":
+                    terms.append(entry.display[finding.start : finding.end])
+        return _unique_text(terms)
+    finally:
+        workbook.close()
+
+
+def process_xlsx_document(
+    data: bytes,
+    options: DocumentOptions,
+    engine: DetectionEngine,
+    *,
+    masker: Masker | None,
+    organization_terms,
+    excluded_terms,
+):
+    """Anonymize only cell values while retaining the original workbook structure."""
+    from openpyxl import load_workbook
+
+    media_present = _xlsx_media_present(data, engine.settings)
+    workbook = load_workbook(io.BytesIO(data), read_only=False, data_only=False, keep_links=False)
+    masker = masker or Masker(options.mode)
+    try:
+        source, entries, by_cell = _xlsx_findings(workbook, options, engine, organization_terms, excluded_terms)
+        masked_values = []
+        all_findings = []
+        for entry in entries:
+            findings = by_cell[id(entry.cell)]
+            all_findings.extend(findings)
+            if findings:
+                value = masker.apply(entry.display, findings)
+                entry.cell.value = value
+                masked_values.append(value)
+            else:
+                masked_values.append(entry.display)
+        # Workbook rebuild through openpyxl retains tables, formulas, styles,
+        # merges, widths, freeze panes and conditional formatting. Media is
+        # intentionally removed before saving so it cannot leave the contour.
+        for sheet in workbook.worksheets:
+            sheet._images.clear()
+            sheet._charts.clear()
+        # Retain ordinary corporate sheet names, but never leak a structured PII
+        # value (for example an email address) through workbook metadata.
+        for index, sheet in enumerate(workbook.worksheets, start=1):
+            if engine.rules.analyze(sheet.title, [str(entity) for entity in options.entities], None):
+                sheet.title = f"Sheet {index}"
+        engine.assert_no_residual_structured_identifiers("\n".join(masked_values), options)
+        stream = io.BytesIO()
+        workbook.save(stream)
+    finally:
+        workbook.close()
+    warnings = ["xlsx_structure_preserved_with_cell_level_replacement"]
+    if media_present:
+        warnings.append("workbook_media_charts_and_embeddings_removed")
+    if engine.resolve(options) == "rules":
+        warnings.append("rules_only_does_not_detect_names_or_addresses")
+    if any(item.entity_type == "SENSITIVE" for item in all_findings):
+        warnings.append("overlapping_entity_types_masked_as_union")
+    return (
+        stream.getvalue(),
+        {
+            "profile": engine.resolve(options),
+            "counts": dict(Counter(item.entity_type for item in all_findings)),
+            "finding_count": len(all_findings),
+            "characters": len(source),
+            "warnings": warnings,
+            "output_name": "anonymized.xlsx",
+            "output_mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        },
+    )
+
+
+def _unique_text(values):
+    result = {}
+    for value in values:
+        stripped = value.strip()
+        if stripped:
+            result.setdefault(stripped.casefold(), stripped)
+    return list(result.values())
+
+
 def convert_pdf_to_docx(data: bytes) -> bytes:
     """Use a purpose-built local converter before applying the DOCX sanitizer.
 
@@ -694,6 +902,15 @@ def process_document(
     excluded_terms: list[str] | None = None,
     known_business_codes: set[str] | None = None,
 ):
+    if kind == "xlsx" and options.output == "document":
+        return process_xlsx_document(
+            data,
+            options,
+            engine,
+            masker=masker,
+            organization_terms=organization_terms,
+            excluded_terms=excluded_terms,
+        )
     if kind == "pdf" and options.output == "document":
         # Validate source PDF before conversion (page limits, scan/image policy).
         pdf_extracted = extract_pdf(data, engine.settings)

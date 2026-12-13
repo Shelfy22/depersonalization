@@ -497,14 +497,17 @@ class OrganizationSessionService:
         return self.store.get_public(session_id, context.user_id)
 
     def detect(self, session_id: str):
-        from app.documents import extract
+        from app.documents import detect_xlsx_organizations, extract
 
         session = self.store.get_for_detection(session_id)
-        extracted = extract(session["data"], session["kind"], self.engine.settings)
-        source = "\n".join(segment.text for segment in extracted.segments)
         with self.engine.gate:
-            findings = self.engine.detect(source, session["options"])
-        terms = [source[item.start : item.end] for item in findings if item.entity_type == "ORGANIZATION"]
+            if session["kind"] == "xlsx":
+                terms = detect_xlsx_organizations(session["data"], session["options"], self.engine)
+            else:
+                extracted = extract(session["data"], session["kind"], self.engine.settings)
+                source = "\n".join(segment.text for segment in extracted.segments)
+                findings = self.engine.detect(source, session["options"])
+                terms = [source[item.start : item.end] for item in findings if item.entity_type == "ORGANIZATION"]
         self.store.complete_detection(session_id, terms)
 
     def claim_finalization(self, session_id: str, user_id: str):
@@ -598,10 +601,9 @@ def _unique_terms(values: list[str]):
 
 
 def _new_token():
-    # A token is not an authorization credential: restoration additionally
-    # requires the session owner. 32 bits keeps collision probability negligible
-    # for one report while fitting ordinary PDF table cells at a readable size.
-    return f"[O_{secrets.token_urlsafe(4)}]"
+    # Keep a stable, workflow-friendly format. PDF output is now DOCX, so tokens
+    # no longer need to fit inside narrow PDF glyph rectangles.
+    return f"[ORG_{secrets.token_hex(8).upper()}]"
 
 
 _VISIBLE_STATES = {"detecting", "review", "finalizing", "awaiting_llm", "failed"}

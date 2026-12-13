@@ -92,11 +92,12 @@ def test_xlsx_hidden_sheets_and_literals(engine):
     workbook.save(stream)
     output, report = process_document(stream.getvalue(), "xlsx", DocumentOptions(output="document"), engine)
     cleaned = load_workbook(io.BytesIO(output))
-    assert cleaned.sheetnames == ["Sheet 1", "Sheet 2"]
+    assert cleaned.sheetnames == ["Sheet", "Sheet 2"]
+    assert "person@example.ru" not in cleaned.sheetnames
     assert cleaned.worksheets[0]["A1"].value.startswith("[EMAIL_")
     assert cleaned.worksheets[1]["C3"].value.startswith("[EMAIL_")
     assert cleaned.worksheets[0]["B2"].data_type == "s"
-    assert report["counts"]["EMAIL"] == 3
+    assert report["counts"]["EMAIL"] == 2
 
 
 def test_xlsx_charts_are_removed_without_blocking_text_anonymization(engine):
@@ -125,7 +126,7 @@ def test_xlsx_formulas_rejected(engine):
         process_document(stream.getvalue(), "xlsx", DocumentOptions(), engine)
 
 
-def test_xlsx_formulas_use_cached_values_and_do_not_export_formula(engine):
+def test_xlsx_formulas_are_preserved(engine):
     workbook = Workbook()
     workbook.active["A1"] = "=1+2"
     stream = io.BytesIO()
@@ -140,8 +141,8 @@ def test_xlsx_formulas_use_cached_values_and_do_not_export_formula(engine):
             target.writestr(member, content)
     output, report = process_document(cached.getvalue(), "xlsx", DocumentOptions(output="document"), engine)
     cleaned = load_workbook(io.BytesIO(output), data_only=False)
-    assert cleaned.active["A1"].value == "3"
-    assert "formulas_replaced_with_cached_values" in report["warnings"]
+    assert cleaned.active["A1"].value == "=1+2"
+    assert "xlsx_structure_preserved_with_cell_level_replacement" in report["warnings"]
 
 
 def test_cross_paragraph_entity_uses_same_placeholder(engine):

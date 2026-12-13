@@ -161,7 +161,7 @@ def test_pdf_converts_to_docx_and_removes_sensitive_text(engine):
     assert Document(io.BytesIO(output)).tables[0].cell(0, 0).text.startswith("[EMAIL_")
     assert report["counts"]["EMAIL"] == 2
     assert report["output_name"] == "anonymized.docx"
-    assert "pdf_converted_to_docx_layout_best_effort" in report["warnings"]
+    assert "pdf_converted_by_pdf2docx" in report["warnings"]
 
 
 def test_pdf_redacts_only_the_detected_repeated_occurrence(engine):

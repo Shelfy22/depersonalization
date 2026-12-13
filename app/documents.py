@@ -533,7 +533,7 @@ _STRUCTURED_IDENTIFIER_TYPES = {
 }
 
 
-def filter_document_context_findings(extracted: Extracted, findings):
+def filter_document_context_findings(extracted: Extracted, findings, known_business_codes: set[str] | None = None):
     """Do not interpret table labels or declared business-code columns as PII values."""
     source = "\n".join(item.text for item in extracted.segments)
     ranges = []
@@ -554,6 +554,7 @@ def filter_document_context_findings(extracted: Extracted, findings):
         and _digits(segment.text)
     }
     business_codes.update(code for _, _, segment in ranges for code in segment.business_codes)
+    business_codes.update(known_business_codes or set())
     kept = []
     for finding in findings:
         segment = next(
@@ -634,117 +635,23 @@ def export_document(extracted: Extracted, masked_segments: list[str], text: str,
     return stream.getvalue(), mime, extracted.kind
 
 
-def export_pdf_as_docx(data: bytes, extracted: Extracted, findings, masker: Masker, source: str):
-    """Rebuild a layout-aware DOCX from PDF coordinates without editing PDF glyphs.
+def convert_pdf_to_docx(data: bytes) -> bytes:
+    """Use a purpose-built local converter before applying the DOCX sanitizer.
 
-    This is necessarily best-effort: a PDF has no original Word table model.
-    Detected table grids are recreated as Word tables; other content is emitted
-    as ordered paragraphs. Every value is rebuilt from the same masked findings.
+    The converter reconstructs paragraphs, tables and basic formatting from the
+    original PDF. It is not a cloud service and works solely on the supplied
+    bytes. The converted DOCX is then passed through the normal, layout-safe
+    DOCX-to-DOCX anonymization path.
     """
-    from docx import Document
+    from pdf2docx import Converter
 
-    document = Document()
-    properties = document.core_properties
-    properties.author = ""
-    properties.last_modified_by = ""
-    properties.title = ""
-    properties.subject = ""
-    properties.comments = ""
-    fitz = pdf_module()
-    with fitz.open(stream=data, filetype="pdf") as pdf:
-        if pdf.page_count != len(extracted.segments):
-            raise ServiceError("pdf_page_mapping_failed")
-        segment_start = 0
-        for index, segment in enumerate(extracted.segments):
-            page = pdf[segment.location[0]]
-            _, words = _pdf_word_spans(page)
-            emitted = set()
-            try:
-                tables = sorted(page.find_tables().tables, key=lambda table: (table.bbox[1], table.bbox[0]))
-            except Exception:
-                tables = []
-            _append_pdf_page_docx(document, words, tables, segment_start, source, findings, masker, emitted)
-            segment_start += len(segment.text) + 1
-            if index < len(extracted.segments) - 1:
-                document.add_page_break()
-    stream = io.BytesIO()
-    document.save(stream)
-    return (
-        stream.getvalue(),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "docx",
-    )
-
-
-def _append_pdf_page_docx(document, words, tables, segment_start, source, findings, masker, emitted):
-    table_boxes = [table.bbox for table in tables]
-    lines = _pdf_lines(words, table_boxes)
-    line_index = 0
-    for table in tables:
-        while line_index < len(lines) and lines[line_index][0] < table.bbox[1] - 1:
-            document.add_paragraph(
-                _masked_pdf_words(lines[line_index][1], segment_start, source, findings, masker, emitted)
-            )
-            line_index += 1
-        word_table = document.add_table(rows=len(table.rows), cols=table.col_count)
-        word_table.style = "Table Grid"
-        for row_index, row in enumerate(table.rows):
-            for column_index, cell in enumerate(row.cells):
-                if cell is None:
-                    continue
-                cell_words = _words_in_rect(words, cell)
-                paragraph = word_table.cell(row_index, column_index).paragraphs[0]
-                paragraph.text = _masked_pdf_words(cell_words, segment_start, source, findings, masker, emitted)
-    while line_index < len(lines):
-        document.add_paragraph(_masked_pdf_words(lines[line_index][1], segment_start, source, findings, masker, emitted))
-        line_index += 1
-
-
-def _pdf_lines(words, table_boxes):
-    outside = [word for word in words if not any(_word_in_rect(word, box) for box in table_boxes)]
-    grouped = {}
-    for word in outside:
-        _, _, coords, block, line, _ = word
-        grouped.setdefault((block, line), []).append(word)
-    return sorted(
-        ((min(word[2][1] for word in items), sorted(items, key=lambda word: word[2][0])) for items in grouped.values()),
-        key=lambda item: item[0],
-    )
-
-
-def _words_in_rect(words, rect):
-    return [word for word in words if _word_in_rect(word, rect)]
-
-
-def _word_in_rect(word, rect):
-    _, _, (x0, y0, x1, y1), _, _, _ = word
-    center_x, center_y = (x0 + x1) / 2, (y0 + y1) / 2
-    return rect[0] - 1 <= center_x <= rect[2] + 1 and rect[1] - 1 <= center_y <= rect[3] + 1
-
-
-def _masked_pdf_words(words, segment_start, source, findings, masker, emitted):
-    pieces = []
-    previous_line = None
-    for start, end, _, block, line, word in sorted(words, key=lambda item: (item[2][1], item[2][0])):
-        line_key = (block, line)
-        if pieces:
-            pieces.append("\n" if line_key != previous_line else " ")
-        overlaps = [
-            finding
-            for finding in findings
-            if finding.start < segment_start + end and segment_start + start < finding.end
-        ]
-        if overlaps:
-            finding = overlaps[0]
-            key = (finding.start, finding.end, finding.entity_type)
-            if key not in emitted:
-                pieces.append(masker.replacement(source, finding))
-                emitted.add(key)
-            # Other source words belonging to the same finding must not leak.
-        else:
-            pieces.append(word)
-        previous_line = line_key
-    return "".join(pieces).strip()
+    output = io.BytesIO()
+    converter = Converter(stream=data)
+    try:
+        converter.convert(output)
+    finally:
+        converter.close()
+    return output.getvalue()
 
 
 def process_document(
@@ -756,7 +663,24 @@ def process_document(
     masker: Masker | None = None,
     organization_terms: list[str] | None = None,
     excluded_terms: list[str] | None = None,
+    known_business_codes: set[str] | None = None,
 ):
+    if kind == "pdf" and options.output == "document":
+        # Validate source PDF before conversion (page limits, scan/image policy).
+        pdf_extracted = extract_pdf(data, engine.settings)
+        business_codes = {code for segment in pdf_extracted.segments for code in segment.business_codes}
+        output, report = process_document(
+            convert_pdf_to_docx(data),
+            "docx",
+            options,
+            engine,
+            masker=masker,
+            organization_terms=organization_terms,
+            excluded_terms=excluded_terms,
+            known_business_codes=business_codes,
+        )
+        report["warnings"] = ["pdf_converted_by_pdf2docx", *report["warnings"]]
+        return output, report
     extracted = extract(data, kind, engine.settings)
     source = "\n".join(s.text for s in extracted.segments)
     findings = engine.detect(
@@ -765,7 +689,7 @@ def process_document(
         organization_terms=organization_terms,
         excluded_terms=excluded_terms,
     )
-    findings = filter_document_context_findings(extracted, findings)
+    findings = filter_document_context_findings(extracted, findings, known_business_codes)
     masker = masker or Masker(options.mode)
     masked_text = masker.apply(source, findings)
     engine.assert_no_residual_structured_identifiers(masked_text, options)
@@ -791,9 +715,7 @@ def process_document(
         masked_segments.append("".join(pieces))
         cursor = end + 1
     if options.output == "document":
-        if kind == "pdf":
-            output, mime, extension = export_pdf_as_docx(data, extracted, findings, masker, source)
-        elif kind == "docx":
+        if kind == "docx":
             output, mime, extension = (
                 export_docx_with_layout(data, extracted, masked_segments),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

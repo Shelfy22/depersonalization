@@ -141,27 +141,21 @@ def test_archive_expansion_limit(settings):
         extract(stream.getvalue(), "docx", settings)
 
 
-def test_pdf_preserves_page_layout_and_removes_sensitive_text(engine):
+def test_pdf_converts_to_docx_and_removes_sensitive_text(engine):
     fitz = pytest.importorskip("pymupdf")
     original = fitz.open()
     page = original.new_page()
     page.insert_text((50, 50), "Mail: hello@example.ru")
-    # Grid lines stand in for a table: they must survive physical redaction.
-    page.draw_rect(fitz.Rect(40, 70, 300, 150), color=(0, 0, 0), width=1)
-    page.draw_line((40, 110), (300, 110), color=(0, 0, 0), width=1)
     page.insert_text((50, 95), "invoice@example.ru")
     original.set_metadata({"author": "private-author"})
     original.embfile_add("secret.txt", b"secret attachment")
     output, report = process_document(original.tobytes(), "pdf", DocumentOptions(output="document"), engine)
-    with fitz.open(stream=output, filetype="pdf") as cleaned:
-        text = "".join(page.get_text() for page in cleaned)
-        assert cleaned.page_count == 1
-        assert "hello@example.ru" not in text and "invoice@example.ru" not in text
-        assert "[EMAIL_" in text
-        assert len(cleaned[0].get_drawings()) >= 2
-        assert cleaned.embfile_count() == 0
-        assert cleaned.metadata["author"] != "private-author"
+    text = "\n".join(paragraph.text for paragraph in Document(io.BytesIO(output)).paragraphs)
+    assert "hello@example.ru" not in text and "invoice@example.ru" not in text
+    assert "[EMAIL_" in text
     assert report["counts"]["EMAIL"] == 2
+    assert report["output_name"] == "anonymized.docx"
+    assert "pdf_converted_to_docx_text_only" in report["warnings"]
 
 
 def test_pdf_redacts_only_the_detected_repeated_occurrence(engine):
@@ -195,25 +189,18 @@ def test_pdf_writes_reversible_organization_token(engine):
     page = original.new_page()
     page.insert_text((50, 50), "Company Test")
     data = original.tobytes()
-    extracted = extract(data, "pdf", engine.settings)
-    source = "\n".join(segment.text for segment in extracted.segments)
-    finding = Finding(
-        start=source.index("Company Test"),
-        end=source.index("Company Test") + len("Company Test"),
-        entity_type="ORGANIZATION",
-        score=1,
-        sources=["test"],
-    )
-    output = export_pdf_with_layout(
+    output, report = process_document(
         data,
-        extracted,
-        [finding],
-        OrganizationMasker({"company test": "[ORG_A1B2C3D4]"}),
+        "pdf",
+        DocumentOptions(output="document", entities=["ORGANIZATION"]),
+        engine,
+        masker=OrganizationMasker({"company test": "[ORG_A1B2C3D4]"}),
+        organization_terms=["Company Test"],
     )
-    with fitz.open(stream=output, filetype="pdf") as cleaned:
-        text = cleaned[0].get_text()
+    text = "\n".join(paragraph.text for paragraph in Document(io.BytesIO(output)).paragraphs)
     assert "Company Test" not in text
     assert "[ORG_A1B2C3D4]" in text
+    assert report["output_name"] == "anonymized.docx"
 
 
 def test_pdf_business_code_column_preserves_repeated_values(engine):
@@ -228,8 +215,7 @@ def test_pdf_business_code_column_preserves_repeated_values(engine):
     output, report = process_document(
         original.tobytes(), "pdf", DocumentOptions(profile="rules", output="document"), engine
     )
-    with fitz.open(stream=output, filetype="pdf") as cleaned:
-        text = cleaned[0].get_text()
+    text = "\n".join(paragraph.text for paragraph in Document(io.BytesIO(output)).paragraphs)
     assert text.count("7707083893") == 2
     assert "INN" not in report["counts"]
 
@@ -248,8 +234,7 @@ def test_pdf_redacts_every_detected_repeated_medical_value(engine):
     output, report = process_document(
         original.tobytes(), "pdf", DocumentOptions(profile="rules", output="document"), engine
     )
-    with fitz.open(stream=output, filetype="pdf") as cleaned:
-        text = "".join(page.get_text() for page in cleaned)
+    text = "\n".join(paragraph.text for paragraph in Document(io.BytesIO(output)).paragraphs)
     assert "сахарный диабет" not in text.casefold()
     assert report["counts"]["MEDICAL_INFO"] == 2
 

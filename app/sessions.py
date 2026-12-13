@@ -529,7 +529,7 @@ class OrganizationSessionService:
             session_id,
             output,
             report["output_mime"],
-            session["kind"] if session["options"].output == "document" else "txt",
+            report["output_name"].rsplit(".", 1)[-1],
             tokens,
         )
         return report

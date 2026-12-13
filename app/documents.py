@@ -186,7 +186,7 @@ def extract_pdf(data: bytes, settings: Settings):
         "pdf",
         warnings=[
             "pdf_text_extraction_requires_review_of_reading_order",
-            "pdf_layout_preserved_but_mask_positions_require_review",
+            "pdf_converted_to_docx_text_only",
         ],
     )
     with fitz.open(stream=data, filetype="pdf") as document:
@@ -634,6 +634,36 @@ def export_document(extracted: Extracted, masked_segments: list[str], text: str,
     return stream.getvalue(), mime, extracted.kind
 
 
+def export_pdf_as_docx(extracted: Extracted, masked_segments: list[str]):
+    """Produce a safe text DOCX from a PDF instead of editing fragile PDF glyph positions.
+
+    PDF tables and original typography cannot be recovered reliably from text
+    coordinates, but page boundaries and line breaks are retained for review and
+    the resulting token text is selectable by an external LLM.
+    """
+    from docx import Document
+
+    document = Document()
+    properties = document.core_properties
+    properties.author = ""
+    properties.last_modified_by = ""
+    properties.title = ""
+    properties.subject = ""
+    properties.comments = ""
+    for index, value in enumerate(masked_segments):
+        for line in value.splitlines() or [""]:
+            document.add_paragraph(line)
+        if index < len(masked_segments) - 1:
+            document.add_page_break()
+    stream = io.BytesIO()
+    document.save(stream)
+    return (
+        stream.getvalue(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+    )
+
+
 def process_document(
     data: bytes,
     kind: str,
@@ -679,11 +709,7 @@ def process_document(
         cursor = end + 1
     if options.output == "document":
         if kind == "pdf":
-            output, mime, extension = (
-                export_pdf_with_layout(data, extracted, findings, masker),
-                "application/pdf",
-                "pdf",
-            )
+            output, mime, extension = export_pdf_as_docx(extracted, masked_segments)
         elif kind == "docx":
             output, mime, extension = (
                 export_docx_with_layout(data, extracted, masked_segments),

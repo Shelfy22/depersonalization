@@ -17,6 +17,8 @@ W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 DOCX_TEXT_NODES = {W + "t", W + "delText"}
 DOCX_BREAK_NODES = {W + "tab", W + "br", W + "cr"}
+DOCX_REMOVED_PART_PREFIXES = ("word/media/", "word/embeddings/", "word/charts/", "word/diagrams/", "word/activeX/")
+DOCX_VISUAL_TAG_SUFFIXES = ("}drawing", "}pict", "}object", "}oleObject", "}AlternateContent")
 
 
 @dataclass
@@ -75,8 +77,8 @@ def extract_docx(data: bytes, settings: Settings):
         names = archive.namelist()
         if "word/document.xml" not in names:
             raise ServiceError("invalid_docx")
-        if any(n.startswith(("word/media/", "word/embeddings/")) or "vbaProject" in n for n in names):
-            raise ServiceError("office_images_or_embeddings_require_separate_processing")
+        if any(n.startswith(DOCX_REMOVED_PART_PREFIXES) or "vbaProject" in n for n in names):
+            result.warnings.append("office_media_charts_and_embeddings_removed")
         # Includes tables, headers, footers, comments, footnotes, deleted/hidden text.
         parts = ["word/document.xml"] + sorted(
             n
@@ -85,10 +87,7 @@ def extract_docx(data: bytes, settings: Settings):
         )
         for name in parts:
             root = ElementTree.fromstring(archive.read(name))
-            if any(
-                node.tag.endswith(("}drawing", "}object", "}pict", "}altChunk", "}txbxContent"))
-                for node in root.iter()
-            ):
+            if any(node.tag.endswith(("}altChunk", "}txbxContent")) for node in root.iter()):
                 raise ServiceError("unsupported_office_content")
             table_context = _docx_table_context(root)
             for index, paragraph in enumerate(root.iter(W + "p")):
@@ -117,10 +116,10 @@ def extract_xlsx(data: bytes, settings: Settings):
     )
     with check_zip(data, settings) as archive:
         if any(
-            n.startswith(("xl/media/", "xl/embeddings/", "xl/drawings/")) or "vbaProject" in n
+            n.startswith(("xl/media/", "xl/embeddings/", "xl/drawings/", "xl/charts/")) or "vbaProject" in n
             for n in archive.namelist()
         ):
-            raise ServiceError("office_images_or_embeddings_require_separate_processing")
+            result.warnings.append("workbook_media_charts_and_embeddings_removed")
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
     cached_workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
     try:
@@ -195,8 +194,8 @@ def extract_pdf(data: bytes, settings: Settings):
         if document.page_count > settings.max_pages:
             raise ServiceError("pdf_page_limit_exceeded", 413)
         for page in document:
-            if page.get_images(full=True):
-                raise ServiceError("pdf_images_require_ocr_pipeline")
+            if page.get_images(full=True) and "pdf_media_removed" not in result.warnings:
+                result.warnings.append("pdf_media_removed")
             text, word_spans = _pdf_word_spans(page)
             if not text.strip():
                 raise ServiceError("pdf_empty_or_scanned_page_requires_ocr")
@@ -440,11 +439,12 @@ def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: 
         for member in source.infolist():
             # Office previews can be a screenshot of the original first page.
             # Never keep it after text anonymization.
-            if member.filename.startswith("docProps/thumbnail."):
+            if _docx_part_removed(member.filename):
                 continue
             content = source.read(member.filename)
             if member.filename in parts:
                 root = ElementTree.fromstring(content)
+                _remove_docx_visual_nodes(root)
                 for index, paragraph in enumerate(root.iter(W + "p")):
                     replacement = replacements.get((member.filename, index))
                     if replacement is not None:
@@ -456,10 +456,10 @@ def export_docx_with_layout(data: bytes, extracted: Extracted, masked_segments: 
                     if node.text:
                         node.text = ""
                 content = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
-            elif member.filename == "_rels/.rels":
-                content = _remove_thumbnail_relationship(content)
+            elif member.filename.endswith(".rels"):
+                content = _remove_docx_media_relationships(_remove_thumbnail_relationship(content))
             elif member.filename == "[Content_Types].xml":
-                content = _remove_thumbnail_content_type(content)
+                content = _remove_docx_media_content_types(_remove_thumbnail_content_type(content))
             target.writestr(member, content)
     return stream.getvalue()
 
@@ -483,6 +483,35 @@ def _remove_thumbnail_content_type(content: bytes) -> bytes:
         rb"<Override\b[^>]*\bPartName=[\"']/docProps/thumbnail\.[^\"']+[\"'][^>]*/>",
         b"",
         content,
+    )
+
+
+def _docx_part_removed(name: str) -> bool:
+    return name.startswith("docProps/thumbnail.") or name.startswith(DOCX_REMOVED_PART_PREFIXES) or "vbaProject" in name
+
+
+def _remove_docx_visual_nodes(root):
+    for parent in list(root.iter()):
+        for node in list(parent):
+            if node.tag.endswith(DOCX_VISUAL_TAG_SUFFIXES):
+                parent.remove(node)
+
+
+def _remove_docx_media_relationships(content: bytes) -> bytes:
+    return re.sub(
+        rb"<Relationship\b(?=[^>]*(?:Type|Target)=[\"'][^\"']*(?:image|chart|oleObject|package|diagram|vbaProject|media|embeddings)[^\"']*[\"'])[^>]*/>",
+        b"",
+        content,
+        flags=re.IGNORECASE,
+    )
+
+
+def _remove_docx_media_content_types(content: bytes) -> bytes:
+    return re.sub(
+        rb"<Override\b[^>]*\bPartName=[\"']/word/(?:media|embeddings|charts|diagrams|activeX)/[^\"']+[\"'][^>]*/>",
+        b"",
+        content,
+        flags=re.IGNORECASE,
     )
 
 
@@ -679,7 +708,9 @@ def process_document(
             excluded_terms=excluded_terms,
             known_business_codes=business_codes,
         )
-        report["warnings"] = ["pdf_converted_by_pdf2docx", *report["warnings"]]
+        report["warnings"] = list(
+            dict.fromkeys(["pdf_converted_by_pdf2docx", *pdf_extracted.warnings, *report["warnings"]])
+        )
         return output, report
     extracted = extract(data, kind, engine.settings)
     source = "\n".join(s.text for s in extracted.segments)

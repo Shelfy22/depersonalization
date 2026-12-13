@@ -64,6 +64,22 @@ def test_docx_business_code_column_is_not_masked_as_an_inn(engine):
     assert "INN" not in report["counts"]
 
 
+def test_docx_images_are_removed_without_blocking_text_anonymization(engine):
+    fitz = pytest.importorskip("pymupdf")
+    document = Document()
+    document.add_paragraph("contact@example.ru")
+    image = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 10, 10), False)
+    image.clear_with(255)
+    document.add_picture(io.BytesIO(image.tobytes("png")))
+    stream = io.BytesIO()
+    document.save(stream)
+    output, report = process_document(stream.getvalue(), "docx", DocumentOptions(output="document"), engine)
+    with zipfile.ZipFile(io.BytesIO(output)) as archive:
+        assert not any(name.startswith("word/media/") for name in archive.namelist())
+    assert "contact@example.ru" not in "\n".join(p.text for p in Document(io.BytesIO(output)).paragraphs)
+    assert "office_media_charts_and_embeddings_removed" in report["warnings"]
+
+
 def test_xlsx_hidden_sheets_and_literals(engine):
     workbook = Workbook()
     workbook.active["A1"] = "hello@example.ru"
@@ -81,6 +97,23 @@ def test_xlsx_hidden_sheets_and_literals(engine):
     assert cleaned.worksheets[1]["C3"].value.startswith("[EMAIL_")
     assert cleaned.worksheets[0]["B2"].data_type == "s"
     assert report["counts"]["EMAIL"] == 3
+
+
+def test_xlsx_charts_are_removed_without_blocking_text_anonymization(engine):
+    from openpyxl.chart import BarChart, Reference
+
+    workbook = Workbook()
+    workbook.active.append(["email", "value"])
+    workbook.active.append(["chart@example.ru", 10])
+    chart = BarChart()
+    chart.add_data(Reference(workbook.active, min_col=2, min_row=1, max_row=2), titles_from_data=True)
+    workbook.active.add_chart(chart, "D1")
+    stream = io.BytesIO()
+    workbook.save(stream)
+    output, report = process_document(stream.getvalue(), "xlsx", DocumentOptions(output="document"), engine)
+    with zipfile.ZipFile(io.BytesIO(output)) as archive:
+        assert not any(name.startswith(("xl/drawings/", "xl/charts/")) for name in archive.namelist())
+    assert "workbook_media_charts_and_embeddings_removed" in report["warnings"]
 
 
 def test_xlsx_formulas_rejected(engine):
@@ -256,5 +289,7 @@ def test_pdf_images_and_empty_pages_rejected(engine):
     image = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 10, 10), False)
     image.clear_with(255)
     page.insert_image(fitz.Rect(50, 80, 100, 130), pixmap=image)
-    with pytest.raises(ServiceError, match="pdf_images_require_ocr"):
-        process_document(document.tobytes(), "pdf", DocumentOptions(), engine)
+    output, report = process_document(document.tobytes(), "pdf", DocumentOptions(output="document"), engine)
+    with zipfile.ZipFile(io.BytesIO(output)) as archive:
+        assert not any(name.startswith("word/media/") for name in archive.namelist())
+    assert "pdf_media_removed" in report["warnings"]

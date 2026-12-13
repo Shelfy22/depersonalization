@@ -4,6 +4,7 @@ import io
 import re
 import zipfile
 from collections import Counter
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -60,6 +61,8 @@ class XlsxCellInput:
     display: str
     start: int
     end: int
+    header: str | None
+    forced_entity: str | None
 
 
 def check_zip(data: bytes, settings: Settings):
@@ -550,7 +553,10 @@ def _xlsx_header_row(sheet):
     """Use a conventional early header row without scanning the entire workbook twice."""
     for row in sheet.iter_rows(min_row=1, max_row=min(sheet.max_row or 0, 20)):
         values = [str(cell.value).strip().casefold() for cell in row if cell.value is not None]
-        if any(value in {"код", "регион", "территория", "игрок", "цкг"} for value in values):
+        if any(
+            value in {"код", "регион", "территория", "игрок", "цкг"} or _PERSONAL_XLSX_HEADER.search(value)
+            for value in values
+        ):
             return row[0].row
     return None
 
@@ -705,6 +711,46 @@ def _is_xlsx_personal_field(header: str | None) -> bool:
     return bool(header and _PERSONAL_XLSX_HEADER.search(header))
 
 
+def _xlsx_forced_entity(header: str | None, value: str) -> str | None:
+    normalized = _normalize_field_name(header or "")
+    if re.search(r"(?:кратк\w*\s+)?фио|фамил|имя|отчеств", normalized):
+        return "PERSON"
+    if re.search(r"дата\s*рожд|д\.\s*р\.?", normalized):
+        return "DATE_OF_BIRTH"
+    if "паспорт" in normalized:
+        return "PASSPORT"
+    if "снилс" in normalized or "страхов" in normalized:
+        return "SNILS"
+    if "иин" in normalized:
+        return "IIN"
+    if "инн" in normalized:
+        return "INN"
+    if re.search(r"телефон|моб", normalized):
+        return "PHONE"
+    if re.search(r"e-?mail|почт", normalized):
+        return "EMAIL"
+    if "адрес" in normalized:
+        return "ADDRESS"
+    if re.search(r"табельн|employee\s*id", normalized):
+        return "EMPLOYEE_ID"
+    if re.search(r"водитель|удостоверен", normalized):
+        return "DRIVER_LICENSE"
+    if re.search(r"сч[её]т|карт", normalized):
+        return "BANK_ACCOUNT"
+    digits = _digits(value)
+    if len(digits) == 20:
+        return "BANK_ACCOUNT"
+    if re.fullmatch(r"\d{2}[\s-]?\d{2}[\s-]?\d{6}", value.strip()):
+        return "DRIVER_LICENSE"
+    return None
+
+
+def _xlsx_personal_finance(header: str | None, value: str) -> bool:
+    return bool(
+        re.search(r"(?:оклад|зарплат|личн\w*\s+доход|долг|задолжен)", f"{header or ''} {value}", re.IGNORECASE)
+    )
+
+
 def _xlsx_media_present(data: bytes, settings: Settings) -> bool:
     with check_zip(data, settings) as archive:
         return any(
@@ -743,12 +789,13 @@ def _xlsx_inputs(workbook, settings: Settings):
                 display = _xlsx_display(value)
                 if not display:
                     continue
+                forced_entity = _xlsx_forced_entity(header, display)
                 prefix = f"{header}: " if header else ""
                 start = cursor + len(prefix)
                 end = start + len(display)
                 pieces.extend((prefix, display, "\n\x1e\n"))
                 cursor = end + 3
-                entries.append(XlsxCellInput(cell, display, start, end))
+                entries.append(XlsxCellInput(cell, display, start, end, header, forced_entity))
     source = "".join(pieces)
     if len(source) > settings.max_document_chars:
         raise ServiceError("document_text_limit_exceeded", 413)
@@ -767,17 +814,31 @@ def _xlsx_findings(workbook, options: DocumentOptions, engine: DetectionEngine, 
         item
         for item in findings
         if not (
-            item.entity_type in {"INN", "IIN"} and _digits(source[item.start : item.end]) in business_codes
+            item.entity_type in {"INN", "IIN", "OGRN", "OGRNIP", "PHONE", "BANK_CARD", "IP_ADDRESS", "SENSITIVE"}
+            and _digits(source[item.start : item.end]) in business_codes
         )
     ]
     by_cell: dict[int, list[Finding]] = {id(item.cell): [] for item in entries}
     for item in findings:
         for entry in entries:
             if entry.start <= item.start and item.end <= entry.end:
+                if item.entity_type == "FINANCIAL_AMOUNT" and not _xlsx_personal_finance(entry.header, entry.display):
+                    break
                 by_cell[id(entry.cell)].append(
                     item.model_copy(update={"start": item.start - entry.start, "end": item.end - entry.start})
                 )
                 break
+    for entry in entries:
+        if entry.forced_entity:
+            by_cell[id(entry.cell)] = [
+                Finding(
+                    start=0,
+                    end=len(entry.display),
+                    entity_type=entry.forced_entity,
+                    score=1,
+                    sources=["xlsx_header_policy"],
+                )
+            ]
     return source, entries, by_cell
 
 
@@ -790,6 +851,8 @@ def detect_xlsx_organizations(data: bytes, options: DocumentOptions, engine: Det
         _, entries, by_cell = _xlsx_findings(workbook, options, engine, None, None)
         terms = []
         for entry in entries:
+            if _normalize_field_name(entry.header or "") == "игрок":
+                terms.append(entry.display)
             for finding in by_cell[id(entry.cell)]:
                 if finding.entity_type == "ORGANIZATION":
                     terms.append(entry.display[finding.start : finding.end])
@@ -817,12 +880,21 @@ def process_xlsx_document(
         source, entries, by_cell = _xlsx_findings(workbook, options, engine, organization_terms, excluded_terms)
         masked_values = []
         all_findings = []
+        formula_count = 0
+        for sheet in workbook.worksheets:
+            formula_count += sum(1 for row in sheet.iter_rows() for cell in row if cell.data_type == "f")
         for entry in entries:
             findings = by_cell[id(entry.cell)]
             all_findings.extend(findings)
             if findings:
                 value = masker.apply(entry.display, findings)
                 entry.cell.value = value
+                if value.startswith("["):
+                    alignment = copy(entry.cell.alignment)
+                    alignment.wrap_text = True
+                    entry.cell.alignment = alignment
+                    if entry.cell.parent.row_dimensions[entry.cell.row].height is None:
+                        entry.cell.parent.row_dimensions[entry.cell.row].height = 30
                 masked_values.append(value)
             else:
                 masked_values.append(entry.display)
@@ -837,6 +909,10 @@ def process_xlsx_document(
         for index, sheet in enumerate(workbook.worksheets, start=1):
             if engine.rules.analyze(sheet.title, [str(entity) for entity in options.entities], None):
                 sheet.title = f"Sheet {index}"
+        if formula_count:
+            workbook.calculation.fullCalcOnLoad = True
+            workbook.calculation.forceFullCalc = True
+            workbook.calculation.calcMode = "auto"
         engine.assert_no_residual_structured_identifiers("\n".join(masked_values), options)
         stream = io.BytesIO()
         workbook.save(stream)
@@ -845,6 +921,8 @@ def process_xlsx_document(
     warnings = ["xlsx_structure_preserved_with_cell_level_replacement"]
     if media_present:
         warnings.append("workbook_media_charts_and_embeddings_removed")
+    if formula_count:
+        warnings.append("xlsx_formulas_recalculate_on_open")
     if engine.resolve(options) == "rules":
         warnings.append("rules_only_does_not_detect_names_or_addresses")
     if any(item.entity_type == "SENSITIVE" for item in all_findings):

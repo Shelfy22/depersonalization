@@ -143,6 +143,8 @@ def test_xlsx_formulas_are_preserved(engine):
     cleaned = load_workbook(io.BytesIO(output), data_only=False)
     assert cleaned.active["A1"].value == "=1+2"
     assert "xlsx_structure_preserved_with_cell_level_replacement" in report["warnings"]
+    assert "xlsx_formulas_recalculate_on_open" in report["warnings"]
+    assert cleaned.calculation.fullCalcOnLoad and cleaned.calculation.forceFullCalc
 
 
 def test_cross_paragraph_entity_uses_same_placeholder(engine):

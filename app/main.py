@@ -18,6 +18,7 @@ from app.schemas import (
     DictionaryUpsert,
     DocumentOptions,
     EntityType,
+    ExcelColumnsRequest,
     RestoreRequest,
     SessionActionRequest,
     SessionContext,
@@ -47,7 +48,7 @@ class BoundaryMiddleware:
                 return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
         limit = (
             self.settings.max_upload_mb * 1024**2 + 128 * 1024
-            if scope["path"] in {"/v1/documents", "/v1/sessions/documents"}
+            if scope["path"] in {"/v1/documents", "/v1/sessions/documents", "/v1/sessions/excel/preview"}
             else self.settings.max_text_chars * 8 + 128 * 1024
         )
         body = bytearray()
@@ -156,6 +157,7 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             "unsupported_without_media_pipeline": ["BIOMETRIC_DATA"],
             "dictionary_api": "/v1/dictionaries",
             "organization_session_api": "/v1/sessions" if request.app.state.sessions else None,
+            "excel_preview_api": "/v1/sessions/excel/preview" if request.app.state.sessions else None,
             "max_document_chars": settings.max_document_chars,
             "models": {
                 "rubert": settings.rubert_model if detector.rubert else None,
@@ -262,6 +264,43 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         finally:
             await file.close()
 
+    @application.post("/v1/sessions/excel/preview", status_code=201)
+    async def preview_excel_session(
+        request: Request,
+        file: UploadFile = File(...),
+        context: str = Form(...),
+        options: str = Form("{}"),
+    ):
+        """Store an XLSX and return headings before any PII/organization detection."""
+        try:
+            if len(context) > 4_000 or len(options) > 64_000:
+                raise ServiceError("options_limit_exceeded", 413)
+            try:
+                parsed_context = SessionContext.model_validate_json(context)
+                parsed_options = DocumentOptions.model_validate_json(options)
+            except (ValidationError, ValueError) as exc:
+                raise ServiceError("invalid_document_options") from exc
+            if PurePath(file.filename or "").suffix.lower() != ".xlsx":
+                raise ServiceError("xlsx_file_required", 415)
+            data = await file.read(settings.max_upload_mb * 1024**2 + 1)
+            if len(data) > settings.max_upload_mb * 1024**2:
+                raise ServiceError("upload_limit_exceeded", 413)
+            if not data:
+                raise ServiceError("empty_file")
+            from app.documents import preview_xlsx_headers
+
+            preview = await run_in_threadpool(preview_xlsx_headers, data, settings)
+            service = session_service(request)
+            return await run_in_threadpool(
+                service.begin_excel_preview,
+                parsed_context,
+                data,
+                parsed_options.model_copy(update={"output": "document"}),
+                preview,
+            )
+        finally:
+            await file.close()
+
     # This fixed route must precede /v1/sessions/{session_id}; otherwise the
     # literal word "active" would be treated as an invalid session UUID.
     @application.get("/v1/sessions/active")
@@ -275,6 +314,17 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     @application.get("/v1/sessions/{session_id}")
     def session_status(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
         return session_service(request).store.get_public(session_id, user_id)
+
+    @application.post("/v1/sessions/{session_id}/excel-columns", status_code=202)
+    def configure_excel_columns(request: Request, session_id: str, payload: ExcelColumnsRequest):
+        service = session_service(request)
+        result = service.configure_excel_columns(session_id, payload.user_id, payload.columns)
+        try:
+            session_tasks(request).submit_detection(session_id)
+        except ServiceError:
+            service.revert_excel_configuration(session_id, payload.user_id)
+            raise
+        return {"session_id": session_id, "status": result["status"], "status_url": f"/v1/sessions/{session_id}"}
 
     @application.post("/v1/sessions/{session_id}/organizations")
     def add_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):

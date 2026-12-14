@@ -5,10 +5,16 @@ import pytest
 from docx import Document
 from openpyxl import Workbook, load_workbook
 
-from app.documents import export_pdf_with_layout, extract, process_document
+from app.documents import (
+    export_pdf_with_layout,
+    extract,
+    preview_xlsx_headers,
+    process_document,
+    validate_xlsx_column_policy,
+)
 from app.engine import Masker
 from app.errors import ServiceError
-from app.schemas import DocumentOptions, Finding
+from app.schemas import DocumentOptions, ExcelSheetColumns, Finding
 from app.sessions import OrganizationMasker
 
 
@@ -115,6 +121,71 @@ def test_xlsx_charts_are_removed_without_blocking_text_anonymization(engine):
     with zipfile.ZipFile(io.BytesIO(output)) as archive:
         assert not any(name.startswith(("xl/drawings/", "xl/charts/")) for name in archive.namelist())
     assert "workbook_media_charts_and_embeddings_removed" in report["warnings"]
+
+
+def test_xlsx_preview_and_employee_column_policy(engine):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Выгрузка"
+    sheet.append(["Внутренний ключ", "Поставщик", "Закрытая заметка", "Показатель"])
+    # This happens to be a valid ten-digit INN, but the employee protects the
+    # column as a business key before it reaches any detector.
+    sheet.append(["7707083893", "АО Луна", "Внутренний резерв", 12345])
+    stream = io.BytesIO()
+    workbook.save(stream)
+
+    preview = preview_xlsx_headers(stream.getvalue(), engine.settings)
+    assert preview == {
+        "sheets": [
+            {
+                "name": "Выгрузка",
+                "header_row": 1,
+                "columns": [
+                    {"name": "Внутренний ключ", "column": "A", "index": 1},
+                    {"name": "Поставщик", "column": "B", "index": 2},
+                    {"name": "Закрытая заметка", "column": "C", "index": 3},
+                    {"name": "Показатель", "column": "D", "index": 4},
+                ],
+            }
+        ]
+    }
+    columns = [
+        ExcelSheetColumns(
+            sheet="Выгрузка",
+            organization_columns=["Поставщик"],
+            pii_columns=["Закрытая заметка"],
+            preserve_columns=["Внутренний ключ", "Показатель"],
+        )
+    ]
+    validate_xlsx_column_policy(stream.getvalue(), columns, engine.settings)
+    output, report = process_document(
+        stream.getvalue(),
+        "xlsx",
+        DocumentOptions(output="document", excel_columns=columns),
+        engine,
+        masker=OrganizationMasker({"ао луна": "[ORG_A1B2C3D4E5F60708]"}),
+        organization_terms=["АО Луна"],
+    )
+    cleaned = load_workbook(io.BytesIO(output))
+    assert cleaned.active["A2"].value == "7707083893"
+    assert cleaned.active["B2"].value == "[ORG_A1B2C3D4E5F60708]"
+    assert cleaned.active["C2"].value == "[CUSTOM_1]"
+    assert cleaned.active["D2"].value == 12345
+    assert report["counts"]["ORGANIZATION"] == 1
+
+
+def test_xlsx_column_policy_rejects_unknown_header(engine):
+    workbook = Workbook()
+    workbook.active.append(["Поставщик"])
+    workbook.active.append(["АО Луна"])
+    stream = io.BytesIO()
+    workbook.save(stream)
+    with pytest.raises(ServiceError, match="excel_column_not_found"):
+        validate_xlsx_column_policy(
+            stream.getvalue(),
+            [ExcelSheetColumns(sheet="Sheet", organization_columns=["Неизвестная колонка"])],
+            engine.settings,
+        )
 
 
 def test_xlsx_formulas_rejected(engine):

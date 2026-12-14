@@ -84,6 +84,9 @@ class TextRequest(Options):
 
 class DocumentOptions(Options):
     output: Literal["text", "document"] = "text"
+    # Populated only after an XLSX preview. The server validates every selected
+    # sheet/header against the uploaded workbook before it is persisted.
+    excel_columns: list["ExcelSheetColumns"] = Field(default_factory=list, max_length=100)
 
 
 class SessionContext(BaseModel):
@@ -98,6 +101,39 @@ class SessionContext(BaseModel):
 
 class SessionTextRequest(Options, SessionContext):
     text: str = Field(min_length=1, max_length=100_000)
+
+
+class ExcelSheetColumns(BaseModel):
+    """Column choices made by an employee for one worksheet.
+
+    Header names (not A/B/C coordinates) are used deliberately: an export may
+    insert a technical column, while the business meaning of a named column
+    remains the same. Exact validation against the preview prevents typos.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    sheet: str = Field(min_length=1, max_length=128)
+    organization_columns: list[str] = Field(default_factory=list, max_length=100)
+    pii_columns: list[str] = Field(default_factory=list, max_length=100)
+    preserve_columns: list[str] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_columns(self):
+        groups = {
+            "organization_columns": self.organization_columns,
+            "pii_columns": self.pii_columns,
+            "preserve_columns": self.preserve_columns,
+        }
+        seen = {}
+        for group, values in groups.items():
+            for value in values:
+                normalized = " ".join(value.split()).casefold()
+                if not normalized or len(value) > 200:
+                    raise ValueError("Excel column names must contain 1..200 characters")
+                if normalized in seen:
+                    raise ValueError(f"Excel column belongs to both {seen[normalized]} and {group}")
+                seen[normalized] = group
+        return self
 
 
 class SessionTermsRequest(BaseModel):
@@ -115,6 +151,12 @@ class SessionTermsRequest(BaseModel):
 class SessionActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: str = Field(min_length=1, max_length=128)
+
+
+class ExcelColumnsRequest(SessionActionRequest):
+    """Save the reviewed XLSX column policy and begin organization detection."""
+
+    columns: list[ExcelSheetColumns] = Field(min_length=1, max_length=100)
 
 
 class RestoreRequest(SessionActionRequest):

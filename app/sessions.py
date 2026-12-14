@@ -22,7 +22,7 @@ from app.config import Settings
 from app.documents import process_document
 from app.engine import DetectionEngine, Masker
 from app.errors import ServiceError
-from app.schemas import DocumentOptions, EntityType, SessionContext
+from app.schemas import DocumentOptions, EntityType, ExcelSheetColumns, SessionContext
 
 
 class SessionCipher:
@@ -152,7 +152,15 @@ class SessionStore:
         cursor.execute("DELETE FROM anon_report_sessions WHERE expires_at <= CURRENT_TIMESTAMP")
         cursor.execute("DELETE FROM anon_session_download_tokens WHERE expires_at <= CURRENT_TIMESTAMP")
 
-    def create(self, context: SessionContext, kind: str, data: bytes, options: DocumentOptions):
+    def create(
+        self,
+        context: SessionContext,
+        kind: str,
+        data: bytes,
+        options: DocumentOptions,
+        *,
+        status: str = "detecting",
+    ):
         session_id = uuid.uuid4()
         owner = self.cipher.digest("owner", context.user_id)
         expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)
@@ -165,7 +173,7 @@ class SessionStore:
                     INSERT INTO anon_report_sessions (
                         session_id, owner_digest, chat_digest, email_ciphertext, filename_ciphertext,
                         source_kind, source_ciphertext, options_json, status, expires_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, 'detecting', %s)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
                     """,
                     (
                         session_id,
@@ -176,6 +184,7 @@ class SessionStore:
                         kind,
                         self.cipher.encrypt(data, f"source:{session_id}"),
                         options_json,
+                        status,
                         expires_at,
                     ),
                 )
@@ -242,7 +251,7 @@ class SessionStore:
             cursor.execute(
                 """
                 SELECT * FROM anon_report_sessions
-                WHERE owner_digest = %s AND chat_digest = %s AND status IN ('detecting', 'review', 'finalizing', 'awaiting_llm')
+                WHERE owner_digest = %s AND chat_digest = %s AND status IN ('excel_configuring', 'detecting', 'review', 'finalizing', 'awaiting_llm')
                 ORDER BY created_at DESC
                 LIMIT 20
                 """,
@@ -254,6 +263,39 @@ class SessionStore:
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._internal(cursor, session_id, {"detecting"})
             return self._decode_row(cursor, row)
+
+    def get_for_excel_configuration(self, session_id: str, user_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"excel_configuring"})
+            if row["source_kind"] != "xlsx":
+                raise ServiceError("excel_configuration_not_available", 409)
+            return self._decode_row(cursor, row)
+
+    def complete_excel_configuration(
+        self, session_id: str, user_id: str, columns: list[ExcelSheetColumns]
+    ):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"excel_configuring"})
+            options = DocumentOptions.model_validate(row["options_json"])
+            options = options.model_copy(update={"excel_columns": columns})
+            cursor.execute(
+                """
+                UPDATE anon_report_sessions
+                SET options_json = %s::jsonb, status = 'detecting', error_code = NULL
+                WHERE session_id = %s
+                """,
+                (json.dumps(options.model_dump(mode="json"), separators=(",", ":")), row["session_id"]),
+            )
+            row["status"] = "detecting"
+            return self._public(cursor, row)
+
+    def revert_excel_configuration(self, session_id: str, user_id: str):
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"detecting"})
+            cursor.execute(
+                "UPDATE anon_report_sessions SET status = 'excel_configuring' WHERE session_id = %s",
+                (row["session_id"],),
+            )
 
     def complete_detection(self, session_id: str, terms: list[str]):
         with self.connect() as connection, connection.cursor() as cursor:
@@ -419,6 +461,7 @@ class SessionStore:
         return {
             "session_id": str(row["session_id"]),
             "status": row["status"],
+            "source_kind": row["source_kind"],
             "organizations": organizations,
             "organization_count": len(organizations),
             "expires_at": row["expires_at"].isoformat(),
@@ -495,6 +538,25 @@ class OrganizationSessionService:
         session_options = options.model_copy(update={"entities": entities})
         session_id, _ = self.store.create(context, kind, data, session_options)
         return self.store.get_public(session_id, context.user_id)
+
+    def begin_excel_preview(self, context: SessionContext, data: bytes, options: DocumentOptions, preview: dict):
+        """Persist a validated XLSX and wait for the employee's column choices."""
+        entities = list(dict.fromkeys([*options.entities, EntityType.ORGANIZATION]))
+        session_options = options.model_copy(update={"entities": entities, "excel_columns": []})
+        session_id, _ = self.store.create(
+            context, "xlsx", data, session_options, status="excel_configuring"
+        )
+        return {**self.store.get_public(session_id, context.user_id), "excel": preview}
+
+    def configure_excel_columns(self, session_id: str, user_id: str, columns: list[ExcelSheetColumns]):
+        from app.documents import validate_xlsx_column_policy
+
+        session = self.store.get_for_excel_configuration(session_id, user_id)
+        validate_xlsx_column_policy(session["data"], columns, self.engine.settings)
+        return self.store.complete_excel_configuration(session_id, user_id, columns)
+
+    def revert_excel_configuration(self, session_id: str, user_id: str):
+        self.store.revert_excel_configuration(session_id, user_id)
 
     def detect(self, session_id: str):
         from app.documents import detect_xlsx_organizations, extract
@@ -606,4 +668,4 @@ def _new_token():
     return f"[ORG_{secrets.token_hex(8).upper()}]"
 
 
-_VISIBLE_STATES = {"detecting", "review", "finalizing", "awaiting_llm", "failed"}
+_VISIBLE_STATES = {"excel_configuring", "detecting", "review", "finalizing", "awaiting_llm", "failed"}

@@ -63,6 +63,8 @@ class XlsxCellInput:
     end: int
     header: str | None
     forced_entity: str | None
+    sheet_name: str
+    column_role: str | None = None
 
 
 def check_zip(data: bytes, settings: Settings):
@@ -551,6 +553,7 @@ def _docx_cell_text(cell):
 
 def _xlsx_header_row(sheet):
     """Use a conventional early header row without scanning the entire workbook twice."""
+    fallback = None
     for row in sheet.iter_rows(min_row=1, max_row=min(sheet.max_row or 0, 20)):
         values = [str(cell.value).strip().casefold() for cell in row if cell.value is not None]
         if any(
@@ -558,7 +561,12 @@ def _xlsx_header_row(sheet):
             for value in values
         ):
             return row[0].row
-    return None
+        # A custom export may have entirely unfamiliar headers. This fallback is
+        # used only when there was no known Russian business/PII header above;
+        # it lets the employee explicitly select columns during XLSX preview.
+        if fallback is None and (len(values) >= 2 or (sheet.max_column or 0) == 1) and values:
+            fallback = row[0].row
+    return fallback
 
 
 _TABLE_HEADER_NAMES = {"код", "code", "код объекта", "код игрока", "id", "регион", "территория", "дивизион", "игрок", "цкг"}
@@ -759,7 +767,86 @@ def _xlsx_media_present(data: bytes, settings: Settings) -> bool:
         )
 
 
-def _xlsx_inputs(workbook, settings: Settings):
+def preview_xlsx_headers(data: bytes, settings: Settings) -> dict:
+    """Return workbook structure without returning any cell values.
+
+    This is the safe first stage of the XLSX chat flow. It verifies the ZIP
+    limits before parsing and exposes only worksheet names, the inferred header
+    row and column labels needed for the employee's selection.
+    """
+    from openpyxl import load_workbook
+    from openpyxl.utils import get_column_letter
+
+    with check_zip(data, settings) as archive:
+        names = set(archive.namelist())
+        if "xl/workbook.xml" not in names:
+            raise ServiceError("invalid_xlsx")
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
+    except Exception as exc:
+        raise ServiceError("invalid_xlsx") from exc
+    try:
+        sheets = []
+        visited = 0
+        for sheet in workbook.worksheets:
+            if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
+                raise ServiceError("workbook_cell_limit_exceeded", 413)
+            header_row, headers = _xlsx_headers(sheet)
+            visited += (sheet.max_row or 0) * (sheet.max_column or 0)
+            if visited > settings.max_cells:
+                raise ServiceError("workbook_cell_limit_exceeded", 413)
+            sheets.append(
+                {
+                    "name": sheet.title,
+                    "header_row": header_row,
+                    "columns": [
+                        {"name": header, "column": get_column_letter(column), "index": column}
+                        for column, header in headers.items()
+                    ],
+                }
+            )
+        return {"sheets": sheets}
+    finally:
+        workbook.close()
+
+
+def validate_xlsx_column_policy(data: bytes, columns, settings: Settings) -> None:
+    """Reject non-existent or ambiguous user selections before persisting them."""
+    preview = preview_xlsx_headers(data, settings)
+    available = {
+        item["name"]: {" ".join(column["name"].split()).casefold() for column in item["columns"]}
+        for item in preview["sheets"]
+    }
+    for selection in columns:
+        headers = available.get(selection.sheet)
+        if headers is None:
+            raise ServiceError("excel_sheet_not_found")
+        for header in (
+            *selection.organization_columns,
+            *selection.pii_columns,
+            *selection.preserve_columns,
+        ):
+            if " ".join(header.split()).casefold() not in headers:
+                raise ServiceError("excel_column_not_found")
+
+
+def _xlsx_column_role(sheet_name: str, header: str | None, selections) -> str | None:
+    if not header:
+        return None
+    normalized = _normalize_field_name(header)
+    for selection in selections or []:
+        if selection.sheet != sheet_name:
+            continue
+        if normalized in {_normalize_field_name(value) for value in selection.preserve_columns}:
+            return "preserve"
+        if normalized in {_normalize_field_name(value) for value in selection.organization_columns}:
+            return "organization"
+        if normalized in {_normalize_field_name(value) for value in selection.pii_columns}:
+            return "pii"
+    return None
+
+
+def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
     entries: list[XlsxCellInput] = []
     business_codes: set[str] = set()
     pieces: list[str] = []
@@ -778,24 +865,40 @@ def _xlsx_inputs(workbook, settings: Settings):
                     continue
                 header = headers.get(cell.column)
                 value = cell.value
+                column_role = _xlsx_column_role(sheet.title, header, excel_columns)
+                # The employee may explicitly preserve business keys, metrics or
+                # another non-sensitive reference column. Do not send those
+                # cells to either regexes or NER.
+                if column_role == "preserve":
+                    continue
                 if _normalize_field_name(header or "") in _BUSINESS_CODE_HEADERS:
                     business_codes.add(_digits(str(value)))
                     continue
                 # Numeric business metrics must never be handed to NER. Numeric
                 # identifiers are analysed only when their column explicitly says
                 # that it is personal data.
-                if isinstance(value, (int, float)) and not _is_xlsx_personal_field(header):
+                if (
+                    isinstance(value, (int, float))
+                    and not _is_xlsx_personal_field(header)
+                    and column_role != "organization"
+                ):
                     continue
                 display = _xlsx_display(value)
                 if not display:
                     continue
                 forced_entity = _xlsx_forced_entity(header, display)
+                if column_role == "pii":
+                    # A selected free-form column is confidential even when its
+                    # header is unknown to the built-in Russian aliases.
+                    forced_entity = forced_entity or "CUSTOM"
                 prefix = f"{header}: " if header else ""
                 start = cursor + len(prefix)
                 end = start + len(display)
                 pieces.extend((prefix, display, "\n\x1e\n"))
                 cursor = end + 3
-                entries.append(XlsxCellInput(cell, display, start, end, header, forced_entity))
+                entries.append(
+                    XlsxCellInput(cell, display, start, end, header, forced_entity, sheet.title, column_role)
+                )
     source = "".join(pieces)
     if len(source) > settings.max_document_chars:
         raise ServiceError("document_text_limit_exceeded", 413)
@@ -803,7 +906,7 @@ def _xlsx_inputs(workbook, settings: Settings):
 
 
 def _xlsx_findings(workbook, options: DocumentOptions, engine: DetectionEngine, organization_terms, excluded_terms):
-    source, entries, business_codes = _xlsx_inputs(workbook, engine.settings)
+    source, entries, business_codes = _xlsx_inputs(workbook, engine.settings, options.excel_columns)
     findings = engine.detect(
         source,
         options,
@@ -851,7 +954,7 @@ def detect_xlsx_organizations(data: bytes, options: DocumentOptions, engine: Det
         _, entries, by_cell = _xlsx_findings(workbook, options, engine, None, None)
         terms = []
         for entry in entries:
-            if _normalize_field_name(entry.header or "") == "игрок":
+            if entry.column_role == "organization" or _normalize_field_name(entry.header or "") == "игрок":
                 terms.append(entry.display)
             for finding in by_cell[id(entry.cell)]:
                 if finding.entity_type == "ORGANIZATION":

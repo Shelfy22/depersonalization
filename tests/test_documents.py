@@ -5,6 +5,7 @@ import zipfile
 import pytest
 from docx import Document
 from openpyxl import Workbook, load_workbook
+from openpyxl.worksheet.table import Table
 
 from app.documents import (
     export_pdf_with_layout,
@@ -203,6 +204,33 @@ def test_xlsx_column_policy_rejects_unknown_header(engine):
             [ExcelSheetColumns(sheet="Sheet", organization_columns=["Неизвестная колонка"])],
             engine.settings,
         )
+
+
+def test_guided_xlsx_masks_only_data_rows_of_native_table(engine, monkeypatch):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Сотрудники"
+    sheet["A1"] = "СОТРУДНИКИ • ИСКУССТВЕННЫЕ ПДн"
+    sheet["A3"] = "Все значения вымышлены"
+    sheet.append([])
+    sheet.append(["ID строки", "ФИО"])
+    sheet.append(["EMP-001", "Иванов Иван"])
+    sheet.add_table(Table(displayName="Staff", ref="A5:B6"))
+    sheet["A8"] = "Предупреждение о синтетических данных"
+    stream = io.BytesIO()
+    workbook.save(stream)
+    columns = [ExcelSheetColumns(sheet="Сотрудники", pii_columns=["ID строки", "ФИО"])]
+
+    monkeypatch.setattr(engine, "detect", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError()))
+    output, _ = process_document(
+        stream.getvalue(), "xlsx", DocumentOptions(output="document", excel_columns=columns), engine
+    )
+    cleaned = load_workbook(io.BytesIO(output))
+    assert cleaned["Сотрудники"]["A1"].value == "СОТРУДНИКИ • ИСКУССТВЕННЫЕ ПДн"
+    assert cleaned["Сотрудники"]["A3"].value == "Все значения вымышлены"
+    assert cleaned["Сотрудники"]["A6"].value == "[CUSTOM_1]"
+    assert cleaned["Сотрудники"]["B6"].value == "[PERSON_1]"
+    assert cleaned["Сотрудники"]["A8"].value == "Предупреждение о синтетических данных"
 
 
 def test_xlsx_formulas_rejected(engine):

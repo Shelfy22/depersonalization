@@ -709,6 +709,46 @@ def _xlsx_headers(sheet):
     )
 
 
+def _xlsx_data_ranges(sheet, header_row: int | None, headers: dict[int, str]) -> list[tuple[int, int, int, int]]:
+    """Return data-only bounds for a detected header row.
+
+    Prefer native Excel Table refs: unlike a visual layout they explicitly
+    distinguish the header, data rows and explanatory text before/after a
+    table. For ordinary exports without a Table object, use the contiguous
+    non-empty block below the header as a conservative fallback.
+    """
+    if not header_row or not headers:
+        return []
+    from openpyxl.utils.cell import range_boundaries
+
+    bounds = []
+    for table in sheet.tables.values():
+        min_column, min_row, max_column, max_row = range_boundaries(table.ref)
+        if min_row != header_row:
+            continue
+        data_end = max_row - (1 if getattr(table, "totalsRowShown", False) else 0)
+        if data_end > min_row:
+            bounds.append((min_row + 1, data_end, min_column, max_column))
+    if bounds:
+        return bounds
+
+    # A blank separator normally marks the end of a plain exported table. Do
+    # not continue into footnotes or a second layout block merely because the
+    # same column letter is used there.
+    columns = sorted(headers)
+    start = header_row + 1
+    end = start - 1
+    for row in range(start, sheet.max_row + 1):
+        if not any(sheet.cell(row, column).value is not None for column in columns):
+            break
+        end = row
+    return [(start, end, min(columns), max(columns))] if end >= start else []
+
+
+def _xlsx_in_data_ranges(cell, ranges: list[tuple[int, int, int, int]]) -> bool:
+    return any(min_row <= cell.row <= max_row and min_col <= cell.column <= max_col for min_row, max_row, min_col, max_col in ranges)
+
+
 def _xlsx_display(value) -> str:
     if isinstance(value, (datetime, date)):
         return value.strftime("%d.%m.%Y")
@@ -856,6 +896,7 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
         if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
             raise ServiceError("workbook_cell_limit_exceeded", 413)
         header_row, headers = _xlsx_headers(sheet)
+        data_ranges = _xlsx_data_ranges(sheet, header_row, headers)
         for row in sheet.iter_rows():
             for cell in row:
                 visited += 1
@@ -866,6 +907,16 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
                 header = headers.get(cell.column)
                 value = cell.value
                 column_role = _xlsx_column_role(sheet.title, header, excel_columns)
+                # In a guided flow the employee selected a *table column*, not
+                # every cell below the same coordinate. Native Table bounds
+                # prevent captions and footnotes under a table from becoming
+                # artificial PII values.
+                if (
+                    excel_columns
+                    and column_role in {"pii", "organization"}
+                    and not _xlsx_in_data_ranges(cell, data_ranges)
+                ):
+                    continue
                 # The employee may explicitly preserve business keys, metrics or
                 # another non-sensitive reference column. Do not send those
                 # cells to either regexes or NER.

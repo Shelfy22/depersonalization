@@ -1013,6 +1013,13 @@ def process_xlsx_document(
             if engine.rules.analyze(sheet.title, [str(entity) for entity in options.entities], None):
                 sheet.title = f"Sheet {index}"
         if formula_count:
+            # Some valid workbooks omit calcPr entirely. openpyxl exposes that
+            # as None, so create it before requesting a recalculation instead
+            # of failing the whole anonymization after every cell is processed.
+            if workbook.calculation is None:
+                from openpyxl.workbook.properties import CalcProperties
+
+                workbook.calculation = CalcProperties()
             workbook.calculation.fullCalcOnLoad = True
             workbook.calculation.forceFullCalc = True
             workbook.calculation.calcMode = "auto"

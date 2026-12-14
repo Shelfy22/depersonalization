@@ -1,4 +1,5 @@
 import io
+import re
 import zipfile
 
 import pytest
@@ -216,6 +217,29 @@ def test_xlsx_formulas_are_preserved(engine):
     assert "xlsx_structure_preserved_with_cell_level_replacement" in report["warnings"]
     assert "xlsx_formulas_recalculate_on_open" in report["warnings"]
     assert cleaned.calculation.fullCalcOnLoad and cleaned.calculation.forceFullCalc
+
+
+def test_xlsx_formulas_without_calc_properties_are_preserved(engine):
+    workbook = Workbook()
+    workbook.active["A1"] = "=1+2"
+    stream = io.BytesIO()
+    workbook.save(stream)
+    # A workbook is valid without workbookPr/calcPr. openpyxl represents the
+    # absent calculation settings as None after loading it.
+    without_calc_properties = io.BytesIO()
+    with zipfile.ZipFile(stream) as source, zipfile.ZipFile(without_calc_properties, "w", zipfile.ZIP_DEFLATED) as target:
+        for member in source.infolist():
+            content = source.read(member.filename)
+            if member.filename == "xl/workbook.xml":
+                content = re.sub(br"<calcPr[^>]*/>", b"", content)
+            target.writestr(member, content)
+    output, report = process_document(
+        without_calc_properties.getvalue(), "xlsx", DocumentOptions(output="document"), engine
+    )
+    cleaned = load_workbook(io.BytesIO(output), data_only=False)
+    assert cleaned.active["A1"].value == "=1+2"
+    assert cleaned.calculation.fullCalcOnLoad and cleaned.calculation.forceFullCalc
+    assert "xlsx_formulas_recalculate_on_open" in report["warnings"]
 
 
 def test_cross_paragraph_entity_uses_same_placeholder(engine):

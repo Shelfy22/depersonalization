@@ -368,7 +368,10 @@ class SessionStore:
             return (
                 self.cipher.decrypt(row["result_ciphertext"], f"result:{row['session_id']}"),
                 row["result_mime"],
-                row["result_extension"],
+                _anonymized_filename(
+                    self.cipher.decrypt(row["filename_ciphertext"], f"filename:{row['session_id']}").decode("utf-8"),
+                    row["result_extension"],
+                ),
             )
 
     def issue_download_token(self, session_id: str, user_id: str):
@@ -408,7 +411,10 @@ class SessionStore:
             return (
                 self.cipher.decrypt(row["result_ciphertext"], f"result:{row['session_id']}"),
                 row["result_mime"],
-                row["result_extension"],
+                _anonymized_filename(
+                    self.cipher.decrypt(row["filename_ciphertext"], f"filename:{row['session_id']}").decode("utf-8"),
+                    row["result_extension"],
+                ),
             )
 
     def restore(self, session_id: str, user_id: str, text: str):
@@ -666,6 +672,20 @@ def _new_token():
     # Keep a stable, workflow-friendly format. PDF output is now DOCX, so tokens
     # no longer need to fit inside narrow PDF glyph rectangles.
     return f"[ORG_{secrets.token_hex(8).upper()}]"
+
+
+def _anonymized_filename(filename: str, extension: str | None) -> str:
+    """Derive a safe, useful download name without exposing a supplied path."""
+    name = re.split(r"[\\/]", filename)[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip().rstrip(".")
+    # Keep readable Unicode letters in the UTF-8 filename parameter; the HTTP
+    # layer also adds an ASCII fallback for older clients.
+    stem = name.rsplit(".", 1)[0] if "." in name and not name.startswith(".") else name
+    stem = re.sub(r"[<>:\"|?*]", "_", stem).strip(" ._")[:180] or "document"
+    safe_extension = (extension or "bin").lower()
+    if not re.fullmatch(r"[a-z0-9]{1,8}", safe_extension):
+        safe_extension = "bin"
+    return f"{stem}_anonymization.{safe_extension}"
 
 
 _VISIBLE_STATES = {"excel_configuring", "detecting", "review", "finalizing", "awaiting_llm", "failed"}

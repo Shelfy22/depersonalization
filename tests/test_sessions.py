@@ -1,7 +1,7 @@
 import base64
 
 from app.schemas import EntityType, Finding, Options
-from app.sessions import OrganizationMasker, SessionCipher, _new_token
+from app.sessions import OrganizationMasker, SessionCipher, _anonymized_filename, _new_token
 
 
 def test_session_cipher_encrypts_and_binds_context():
@@ -66,6 +66,13 @@ def test_organization_tokens_are_opaque_and_nonsequential():
     first, second = _new_token(), _new_token()
     assert first.startswith("[ORG_") and first.endswith("]")
     assert first != second
+
+
+def test_result_filename_preserves_stem_and_uses_actual_output_extension():
+    assert _anonymized_filename("Отчёт за декабрь.xlsx", "xlsx") == "Отчёт за декабрь_anonymization.xlsx"
+    # PDF is intentionally converted to a DOCX output, and a client-supplied
+    # path must never become part of the server's download name.
+    assert _anonymized_filename("..\\contracts/report.pdf", "docx") == "report_anonymization.docx"
 
 
 def test_session_api_requires_database_configuration(client):

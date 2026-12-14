@@ -1,6 +1,8 @@
 import hmac
+import re
 from contextlib import asynccontextmanager
 from pathlib import PurePath
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, Header, Request, Security, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -28,6 +30,12 @@ from app.schemas import (
     TextResponse,
 )
 from app.sessions import OrganizationSessionService, SessionStore, SessionTaskManager
+
+
+def attachment_headers(filename: str) -> dict[str, str]:
+    """Use RFC 5987 for Russian filenames and a safe ASCII fallback."""
+    fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._") or "anonymization"
+    return {"Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"}
 
 
 class BoundaryMiddleware:
@@ -351,11 +359,11 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
 
     @application.get("/v1/sessions/{session_id}/result")
     def session_result(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
-        output, mime, extension = session_service(request).store.result(session_id, user_id)
+        output, mime, filename = session_service(request).store.result(session_id, user_id)
         return Response(
             output,
             media_type=mime,
-            headers={"Content-Disposition": f'attachment; filename="pseudonymized.{extension}"'},
+            headers=attachment_headers(filename),
         )
 
     @application.post("/v1/sessions/{session_id}/download-link")
@@ -374,11 +382,11 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     @application.get("/downloads/{token}")
     def download_session_result(request: Request, token: str):
         """One-time opaque download URL; authorization occurred when the link was minted."""
-        output, mime, extension = session_service(request).store.consume_download_token(token)
+        output, mime, filename = session_service(request).store.consume_download_token(token)
         return Response(
             output,
             media_type=mime,
-            headers={"Content-Disposition": f'attachment; filename="pseudonymized.{extension}"'},
+            headers=attachment_headers(filename),
         )
 
     @application.post("/v1/documents", status_code=202)

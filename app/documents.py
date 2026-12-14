@@ -905,22 +905,57 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
     return source, entries, business_codes
 
 
+def _xlsx_reviewed_organization_findings(source: str, terms, excluded_terms) -> list[Finding]:
+    """Use only exact reviewed values in the guided XLSX flow.
+
+    Employees deliberately choose the organization columns before this step.
+    Running generic NER through every other spreadsheet cell would make prose,
+    dates and business context vulnerable to false positives.
+    """
+    excluded = {value.strip().casefold() for value in excluded_terms or []}
+    findings = []
+    for term in sorted(_unique_text(terms or []), key=len, reverse=True):
+        if term.casefold() in excluded:
+            continue
+        for match in re.finditer(re.escape(term), source, re.IGNORECASE):
+            findings.append(
+                Finding(
+                    start=match.start(),
+                    end=match.end(),
+                    entity_type="ORGANIZATION",
+                    score=1,
+                    sources=["xlsx_session_review"],
+                )
+            )
+    # Longest exact value wins in an overlap, mirroring the regular reviewed
+    # organization policy while avoiding a model call.
+    selected = []
+    for finding in sorted(findings, key=lambda item: (item.start, -(item.end - item.start), item.end)):
+        if not any(finding.start < item.end and item.start < finding.end for item in selected):
+            selected.append(finding)
+    return selected
+
+
 def _xlsx_findings(workbook, options: DocumentOptions, engine: DetectionEngine, organization_terms, excluded_terms):
     source, entries, business_codes = _xlsx_inputs(workbook, engine.settings, options.excel_columns)
-    findings = engine.detect(
-        source,
-        options,
-        organization_terms=organization_terms,
-        excluded_terms=excluded_terms,
-    )
-    findings = [
-        item
-        for item in findings
-        if not (
-            item.entity_type in {"INN", "IIN", "OGRN", "OGRNIP", "PHONE", "BANK_CARD", "IP_ADDRESS", "SENSITIVE"}
-            and _digits(source[item.start : item.end]) in business_codes
+    if options.excel_columns:
+        findings = _xlsx_reviewed_organization_findings(source, organization_terms, excluded_terms)
+    else:
+        findings = engine.detect(
+            source,
+            options,
+            organization_terms=organization_terms,
+            excluded_terms=excluded_terms,
         )
-    ]
+        findings = [
+            item
+            for item in findings
+            if not (
+                item.entity_type
+                in {"INN", "IIN", "OGRN", "OGRNIP", "PHONE", "BANK_CARD", "IP_ADDRESS", "SENSITIVE"}
+                and _digits(source[item.start : item.end]) in business_codes
+            )
+        ]
     by_cell: dict[int, list[Finding]] = {id(item.cell): [] for item in entries}
     for item in findings:
         for entry in entries:
@@ -1023,7 +1058,8 @@ def process_xlsx_document(
             workbook.calculation.fullCalcOnLoad = True
             workbook.calculation.forceFullCalc = True
             workbook.calculation.calcMode = "auto"
-        engine.assert_no_residual_structured_identifiers("\n".join(masked_values), options)
+        if not options.excel_columns:
+            engine.assert_no_residual_structured_identifiers("\n".join(masked_values), options)
         stream = io.BytesIO()
         workbook.save(stream)
     finally:
@@ -1033,14 +1069,16 @@ def process_xlsx_document(
         warnings.append("workbook_media_charts_and_embeddings_removed")
     if formula_count:
         warnings.append("xlsx_formulas_recalculate_on_open")
-    if engine.resolve(options) == "rules":
+    if options.excel_columns:
+        warnings.append("xlsx_guided_column_policy_no_ner")
+    elif engine.resolve(options) == "rules":
         warnings.append("rules_only_does_not_detect_names_or_addresses")
     if any(item.entity_type == "SENSITIVE" for item in all_findings):
         warnings.append("overlapping_entity_types_masked_as_union")
     return (
         stream.getvalue(),
         {
-            "profile": engine.resolve(options),
+            "profile": "xlsx_column_policy" if options.excel_columns else engine.resolve(options),
             "counts": dict(Counter(item.entity_type for item in all_findings)),
             "finding_count": len(all_findings),
             "characters": len(source),

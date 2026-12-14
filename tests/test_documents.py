@@ -124,7 +124,7 @@ def test_xlsx_charts_are_removed_without_blocking_text_anonymization(engine):
     assert "workbook_media_charts_and_embeddings_removed" in report["warnings"]
 
 
-def test_xlsx_preview_and_employee_column_policy(engine):
+def test_xlsx_preview_and_employee_column_policy(engine, monkeypatch):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Выгрузка"
@@ -159,6 +159,11 @@ def test_xlsx_preview_and_employee_column_policy(engine):
         )
     ]
     validate_xlsx_column_policy(stream.getvalue(), columns, engine.settings)
+
+    def reject_generic_detection(*args, **kwargs):
+        raise AssertionError("Guided XLSX must not call generic NER")
+
+    monkeypatch.setattr(engine, "detect", reject_generic_detection)
     output, report = process_document(
         stream.getvalue(),
         "xlsx",
@@ -173,6 +178,8 @@ def test_xlsx_preview_and_employee_column_policy(engine):
     assert cleaned.active["C2"].value == "[CUSTOM_1]"
     assert cleaned.active["D2"].value == 12345
     assert report["counts"]["ORGANIZATION"] == 1
+    assert report["profile"] == "xlsx_column_policy"
+    assert "xlsx_guided_column_policy_no_ner" in report["warnings"]
 
 
 def test_xlsx_column_policy_rejects_unknown_header(engine):

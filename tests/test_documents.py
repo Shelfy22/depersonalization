@@ -132,6 +132,9 @@ def test_xlsx_preview_and_employee_column_policy(engine, monkeypatch):
     # This happens to be a valid ten-digit INN, but the employee protects the
     # column as a business key before it reaches any detector.
     sheet.append(["7707083893", "АО Луна", "Внутренний резерв", 12345])
+    instructions = workbook.create_sheet("Инструкция")
+    instructions.append(["ФИО"])
+    instructions.append(["Ожидаемое значение"])
     stream = io.BytesIO()
     workbook.save(stream)
 
@@ -147,7 +150,12 @@ def test_xlsx_preview_and_employee_column_policy(engine, monkeypatch):
                     {"name": "Закрытая заметка", "column": "C", "index": 3},
                     {"name": "Показатель", "column": "D", "index": 4},
                 ],
-            }
+            },
+            {
+                "name": "Инструкция",
+                "header_row": 1,
+                "columns": [{"name": "ФИО", "column": "A", "index": 1}],
+            },
         ]
     }
     columns = [
@@ -177,6 +185,7 @@ def test_xlsx_preview_and_employee_column_policy(engine, monkeypatch):
     assert cleaned.active["B2"].value == "[ORG_A1B2C3D4E5F60708]"
     assert cleaned.active["C2"].value == "[CUSTOM_1]"
     assert cleaned.active["D2"].value == 12345
+    assert cleaned["Инструкция"]["A2"].value == "Ожидаемое значение"
     assert report["counts"]["ORGANIZATION"] == 1
     assert report["profile"] == "xlsx_column_policy"
     assert "xlsx_guided_column_policy_no_ner" in report["warnings"]

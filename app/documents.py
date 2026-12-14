@@ -886,7 +886,16 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
                 display = _xlsx_display(value)
                 if not display:
                     continue
-                forced_entity = _xlsx_forced_entity(header, display)
+                # In the guided workflow header aliases are informative only.
+                # They become a masking instruction solely when the employee
+                # explicitly selected this column as PII; otherwise a heading
+                # such as "ФИО" inside an instruction sheet must not alter
+                # nearby ordinary text.
+                forced_entity = (
+                    _xlsx_forced_entity(header, display)
+                    if not excel_columns or column_role == "pii"
+                    else None
+                )
                 if column_role == "pii":
                     # A selected free-form column is confidential even when its
                     # header is unknown to the built-in Russian aliases.

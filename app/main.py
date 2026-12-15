@@ -21,6 +21,7 @@ from app.schemas import (
     DocumentOptions,
     EntityType,
     ExcelColumnsRequest,
+    OrganizationReviewRequest,
     RestoreRequest,
     SessionActionRequest,
     SessionContext,
@@ -341,6 +342,11 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     @application.delete("/v1/sessions/{session_id}/organizations")
     def remove_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
         return session_service(request).store.remove_terms(session_id, payload.user_id, payload.terms)
+
+    @application.post("/v1/sessions/{session_id}/organizations/review")
+    def review_session_organizations(request: Request, session_id: str, payload: OrganizationReviewRequest):
+        """Accept one human-friendly Add/Exclude message for a reviewed session."""
+        return session_service(request).review_organizations(session_id, payload.user_id, payload.message)
 
     @application.post("/v1/sessions/{session_id}/finalize", status_code=202)
     def finalize_session(request: Request, session_id: str, payload: SessionActionRequest):

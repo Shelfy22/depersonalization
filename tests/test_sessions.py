@@ -1,7 +1,15 @@
 import base64
 
+import pytest
+
 from app.schemas import EntityType, Finding, Options
-from app.sessions import OrganizationMasker, SessionCipher, _anonymized_filename, _new_token
+from app.sessions import (
+    OrganizationMasker,
+    SessionCipher,
+    _anonymized_filename,
+    _new_token,
+    parse_organization_review,
+)
 
 
 def test_session_cipher_encrypts_and_binds_context():
@@ -73,6 +81,29 @@ def test_result_filename_preserves_stem_and_uses_actual_output_extension():
     # PDF is intentionally converted to a DOCX output, and a client-supplied
     # path must never become part of the server's download name.
     assert _anonymized_filename("..\\contracts/report.pdf", "docx") == "report_anonymization.docx"
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Добавить: ЭТМ, РАЭК", (["ЭТМ", "РАЭК"], [])),
+        ("ИСКЛЮЧИТЬ: Инфраструктура; Электрика", ([], ["Инфраструктура", "Электрика"])),
+        (
+            'Добавить: "ООО Ромашка, Север", АО Альфа. Исключить: ЦКГ «Розничные магазины»',
+            (["ООО Ромашка, Север", "АО Альфа"], ["ЦКГ «Розничные магазины»"]),
+        ),
+        (
+            "Добавить:\nООО Пример\nАО Другая компания\nИсключить:\nИнфраструктура",
+            (["ООО Пример", "АО Другая компания"], ["Инфраструктура"]),
+        ),
+    ],
+)
+def test_organization_review_parser_accepts_one_line_and_legacy_formats(message, expected):
+    assert parse_organization_review(message) == expected
+
+
+def test_organization_review_parser_deduplicates_terms():
+    assert parse_organization_review("Добавить: ЭТМ, этм\nИсключить: ЦКГ, ЦКГ") == (["ЭТМ"], ["ЦКГ"])
 
 
 def test_session_api_requires_database_configuration(client):

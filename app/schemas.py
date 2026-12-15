@@ -153,6 +153,13 @@ class SessionActionRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=128)
 
 
+class OrganizationReviewRequest(SessionActionRequest):
+    """One employee message with optional Add and Exclude organization commands."""
+
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=20_000)
+
+
 class ExcelColumnsRequest(SessionActionRequest):
     """Save the reviewed XLSX column policy and begin organization detection."""
 

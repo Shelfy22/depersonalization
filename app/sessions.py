@@ -239,6 +239,27 @@ class SessionStore:
             self._insert_exclusions(cursor, row["session_id"], terms)
             return self._public(cursor, row)
 
+    def review_terms(self, session_id: str, user_id: str, add: list[str], exclude: list[str]):
+        """Apply one employee review message atomically before finalization."""
+        excluded = _unique_terms(exclude)
+        excluded_keys = {value.casefold() for value in excluded}
+        added = [value for value in _unique_terms(add) if value.casefold() not in excluded_keys]
+        with self.connect() as connection, connection.cursor() as cursor:
+            row = self._authorized(cursor, session_id, user_id, {"review"})
+            for value in excluded:
+                cursor.execute(
+                    "DELETE FROM anon_session_organizations WHERE session_id = %s AND term_digest = %s",
+                    (row["session_id"], self.cipher.digest("organization", value.casefold())),
+                )
+            self._insert_exclusions(cursor, row["session_id"], excluded)
+            for value in added:
+                cursor.execute(
+                    "DELETE FROM anon_session_organization_exclusions WHERE session_id = %s AND term_digest = %s",
+                    (row["session_id"], self.cipher.digest("organization", value.casefold())),
+                )
+            self._insert_terms(cursor, row["session_id"], added, "manual")
+            return {**self._public(cursor, row), "added": added, "excluded": excluded}
+
     def get_public(self, session_id: str, user_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, _VISIBLE_STATES)
@@ -561,6 +582,10 @@ class OrganizationSessionService:
         validate_xlsx_column_policy(session["data"], columns, self.engine.settings)
         return self.store.complete_excel_configuration(session_id, user_id, columns)
 
+    def review_organizations(self, session_id: str, user_id: str, message: str):
+        add, exclude = parse_organization_review(message)
+        return self.store.review_terms(session_id, user_id, add, exclude)
+
     def revert_excel_configuration(self, session_id: str, user_id: str):
         self.store.revert_excel_configuration(session_id, user_id)
 
@@ -666,6 +691,65 @@ def _unique_terms(values: list[str]):
         if stripped:
             unique.setdefault(stripped.casefold(), stripped)
     return list(unique.values())
+
+
+_REVIEW_COMMAND = re.compile(r"(?iu)(?<![\w])(?P<command>добавить|исключить)\s*:")
+
+
+def parse_organization_review(message: str) -> tuple[list[str], list[str]]:
+    """Parse Add/Exclude commands without an LLM.
+
+    Commas, semicolons and new lines separate values. A comma inside double or
+    Russian guillemet quotes is retained as part of the organization name.
+    Commands may appear on one line or separate lines; the old multi-line form
+    therefore remains valid.
+    """
+    matches = list(_REVIEW_COMMAND.finditer(message))
+    if not matches:
+        raise ServiceError("organization_review_command_not_found")
+    groups = {"добавить": [], "исключить": []}
+    for index, match in enumerate(matches):
+        value = message[match.end() : matches[index + 1].start() if index + 1 < len(matches) else len(message)]
+        groups[match.group("command").casefold()].extend(_split_review_terms(value))
+    add, exclude = _unique_terms(groups["добавить"]), _unique_terms(groups["исключить"])
+    if not add and not exclude:
+        raise ServiceError("organization_review_terms_not_found")
+    for value in [*add, *exclude]:
+        if len(value) > 200 or "\r" in value or "\n" in value:
+            raise ServiceError("invalid_organization_review_term")
+    return add, exclude
+
+
+def _split_review_terms(value: str) -> list[str]:
+    values, current = [], []
+    closing_quote = None
+    for char in value.rstrip(" \t\r\n;."):
+        if char == '"':
+            closing_quote = None if closing_quote == '"' else '"'
+            current.append(char)
+        elif char == "«":
+            closing_quote = "»"
+            current.append(char)
+        elif char == "»" and closing_quote == "»":
+            closing_quote = None
+            current.append(char)
+        elif char in {",", ";", "\n", "\r"} and closing_quote is None:
+            item = "".join(current).strip(" \t;,.")
+            if item:
+                values.append(_strip_syntax_quotes(item))
+            current = []
+        else:
+            current.append(char)
+    item = "".join(current).strip(" \t;,.")
+    if item:
+        values.append(_strip_syntax_quotes(item))
+    return values
+
+
+def _strip_syntax_quotes(value: str) -> str:
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].strip()
+    return value
 
 
 def _new_token():

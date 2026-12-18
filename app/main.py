@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from app.config import Settings
+from app.documents import restore_document_tokens
 from app.engine import DetectionEngine
 from app.errors import ServiceError
 from app.jobs import JobManager
@@ -39,6 +40,15 @@ def attachment_headers(filename: str) -> dict[str, str]:
     return {"Content-Disposition": f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"}
 
 
+def restored_filename(filename: str, extension: str) -> str:
+    """Produce a download name without trusting a client-provided path."""
+    name = re.split(r"[\\/]", filename)[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip().rstrip(".")
+    stem = name.rsplit(".", 1)[0] if "." in name and not name.startswith(".") else name
+    stem = re.sub(r'[<>:"|?*]', "_", stem).strip(" ._")[:180] or "document"
+    return f"{stem}_restored.{extension}"
+
+
 class BoundaryMiddleware:
     """Authenticate and bound the actual body before JSON/multipart parsing."""
 
@@ -55,14 +65,15 @@ class BoundaryMiddleware:
             expected = self.settings.api_key.get_secret_value().encode()
             if not expected or not hmac.compare_digest(supplied, expected):
                 return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+        upload_path = scope["path"] in {
+            "/v1/documents",
+            "/v1/sessions/documents",
+            "/v1/sessions/excel/preview",
+            "/v1/xlsx/inspect",
+        } or (scope["path"].startswith("/v1/sessions/") and scope["path"].endswith("/restore/document"))
         limit = (
             self.settings.max_upload_mb * 1024**2 + 128 * 1024
-            if scope["path"] in {
-                "/v1/documents",
-                "/v1/sessions/documents",
-                "/v1/sessions/excel/preview",
-                "/v1/xlsx/inspect",
-            }
+            if upload_path
             else self.settings.max_text_chars * 8 + 128 * 1024
         )
         body = bytearray()
@@ -171,6 +182,9 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             "unsupported_without_media_pipeline": ["BIOMETRIC_DATA"],
             "dictionary_api": "/v1/dictionaries",
             "organization_session_api": "/v1/sessions" if request.app.state.sessions else None,
+            "session_restore_document_api": "/v1/sessions/{session_id}/restore/document"
+            if request.app.state.sessions
+            else None,
             "excel_preview_api": "/v1/sessions/excel/preview" if request.app.state.sessions else None,
             "xlsx_inspect_api": "/v1/xlsx/inspect",
             "service_mode": settings.service_mode,
@@ -404,6 +418,36 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
     @application.post("/v1/sessions/{session_id}/restore")
     def restore_session(request: Request, session_id: str, payload: RestoreRequest):
         return {"text": session_service(request).store.restore(session_id, payload.user_id, payload.text)}
+
+    @application.post("/v1/sessions/{session_id}/restore/document")
+    async def restore_session_document(
+        request: Request,
+        session_id: str,
+        file: UploadFile = File(...),
+        user_id: str = Form(...),
+    ):
+        """Restore all reversible session tokens in TXT, DOCX, XLSX, PPTX or PDF.
+
+        A PDF is converted to DOCX before replacement, matching the existing PDF
+        anonymization flow.  The owner check occurs before any token mapping is read.
+        """
+        try:
+            kind = PurePath(file.filename or "").suffix.lower().lstrip(".")
+            if kind not in {"txt", "docx", "xlsx", "pptx", "pdf"}:
+                raise ServiceError("unsupported_restore_file_type", 415)
+            data = await file.read(settings.max_upload_mb * 1024**2 + 1)
+            if len(data) > settings.max_upload_mb * 1024**2:
+                raise ServiceError("upload_limit_exceeded", 413)
+            if not data:
+                raise ServiceError("empty_file")
+            store = session_service(request).store
+            token_map = await run_in_threadpool(store.restore_tokens, session_id, user_id)
+            output, mime, extension = await run_in_threadpool(
+                restore_document_tokens, data, kind, token_map, settings
+            )
+            return Response(output, media_type=mime, headers=attachment_headers(restored_filename(file.filename or "document", extension)))
+        finally:
+            await file.close()
 
     @application.delete("/v1/sessions/{session_id}", status_code=204)
     def cancel_session(request: Request, session_id: str, payload: SessionActionRequest):

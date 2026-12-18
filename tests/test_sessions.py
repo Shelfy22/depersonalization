@@ -6,6 +6,7 @@ from app.schemas import EntityType, Finding, Options
 from app.sessions import (
     OrganizationMasker,
     SessionCipher,
+    SessionMasker,
     _anonymized_filename,
     _new_token,
     parse_organization_review,
@@ -25,9 +26,26 @@ def test_organization_terms_are_reversible_while_pii_stays_masked(engine):
     findings = engine.detect(text, options, organization_terms=["ООО Альфа"])
     masker = OrganizationMasker({"ооо альфа": "[ORG_A1B2C3D4]"})
     masked = masker.apply(text, findings)
-    assert masked == "[ORG_A1B2C3D4]: [EMAIL_1]"
+    assert masked.startswith("[ORG_A1B2C3D4]: [EMAIL_")
     assert "ООО Альфа" not in masked
     assert "director@example.org" not in masked
+
+
+def test_session_masker_makes_every_entity_reversible():
+    text = "Ivan, +7 900 123-45-67, 123-456-789 00"
+    findings = [
+        Finding(start=0, end=4, entity_type="PERSON", score=1, sources=["test"]),
+        Finding(start=6, end=22, entity_type="PHONE", score=1, sources=["test"]),
+        Finding(start=24, end=len(text), entity_type="SNILS", score=1, sources=["test"]),
+    ]
+    masker = SessionMasker({})
+    output = masker.apply(text, findings)
+    assert output.count("[") == 3
+    assert {kind for kind, _ in masker.token_values.values()} == {"PERSON", "PHONE", "SNILS"}
+    restored = output
+    for token, (_, value) in masker.token_values.items():
+        restored = restored.replace(token, value)
+    assert restored == text
 
 
 def test_reviewed_organization_wins_over_overlapping_model_finding(engine, monkeypatch):

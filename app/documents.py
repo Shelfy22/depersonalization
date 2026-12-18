@@ -7,6 +7,7 @@ from collections import Counter
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from xml.sax.saxutils import escape as xml_escape
 
 from defusedxml import ElementTree
 
@@ -1213,6 +1214,80 @@ def convert_pdf_to_docx(data: bytes) -> bytes:
     finally:
         converter.close()
     return output.getvalue()
+
+
+def restore_document_tokens(
+    data: bytes, kind: str, token_map: dict[str, str], settings: Settings
+) -> tuple[bytes, str, str]:
+    """Restore session tokens in an employee-supplied result file.
+
+    The function only knows opaque tokens from an already authorised session.  It
+    never performs NER, regex detection or a best-effort guess of a person's data.
+    DOCX, XLSX and PPTX are edited as Open XML packages so tables, slides, formulas
+    and layout remain in place.  PDF has no safe general in-place text editing model;
+    consistent with anonymization, it is converted to DOCX before restoration.
+    """
+    if kind == "txt":
+        try:
+            source = data.decode("utf-8-sig", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ServiceError("text_must_be_utf8_without_null_bytes") from exc
+        if "\x00" in source:
+            raise ServiceError("text_must_be_utf8_without_null_bytes")
+        return _restore_text_tokens(source, token_map).encode("utf-8"), "text/plain; charset=utf-8", "txt"
+    if kind == "pdf":
+        # We intentionally return a DOCX: overwriting a PDF content stream can
+        # re-expose removed glyphs or corrupt its visual layout.
+        converted = convert_pdf_to_docx(data)
+        output = _restore_ooxml_tokens(converted, {"docx"}, token_map, settings)
+        return output, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"
+    if kind not in {"docx", "xlsx", "pptx"}:
+        raise ServiceError("unsupported_restore_file_type", 415)
+    output = _restore_ooxml_tokens(data, {kind}, token_map, settings)
+    mime = {
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    }[kind]
+    return output, mime, kind
+
+
+def _restore_text_tokens(value: str, token_map: dict[str, str]) -> str:
+    if not token_map:
+        return value
+    pattern = re.compile("|".join(re.escape(token) for token in sorted(token_map, key=len, reverse=True)))
+    return pattern.sub(lambda match: token_map[match.group(0)], value)
+
+
+def _restore_ooxml_tokens(data: bytes, expected_kinds: set[str], token_map: dict[str, str], settings: Settings) -> bytes:
+    """Replace exact tokens in XML text nodes without rebuilding the Office file.
+
+    Session tokens are ASCII and the anonymizer writes each one as a contiguous text
+    node.  Raw XML replacement retains every untouched package part byte-for-byte;
+    XML-escaping the restored source value keeps a literal ``&`` or ``<`` valid.
+    """
+    expected = {
+        "docx": "word/document.xml",
+        "xlsx": "xl/workbook.xml",
+        "pptx": "ppt/presentation.xml",
+    }
+    with check_zip(data, settings) as source:
+        names = set(source.namelist())
+        if not any(expected[kind] in names for kind in expected_kinds):
+            raise ServiceError("invalid_or_unsupported_document")
+        stream = io.BytesIO()
+        replacements = [
+            (token.encode("ascii"), xml_escape(value).encode("utf-8"))
+            for token, value in sorted(token_map.items(), key=lambda item: len(item[0]), reverse=True)
+        ]
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as target:
+            for member in source.infolist():
+                content = source.read(member.filename)
+                if member.filename.endswith(".xml"):
+                    for token, value in replacements:
+                        content = content.replace(token, value)
+                target.writestr(member, content)
+    return stream.getvalue()
 
 
 def process_document(

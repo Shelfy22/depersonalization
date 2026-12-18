@@ -13,6 +13,7 @@ from app.documents import (
     inspect_xlsx_route,
     preview_xlsx_headers,
     process_document,
+    restore_document_tokens,
     validate_xlsx_column_policy,
 )
 from app.engine import Masker
@@ -459,3 +460,48 @@ def test_pdf_images_and_empty_pages_rejected(engine):
     with zipfile.ZipFile(io.BytesIO(output)) as archive:
         assert not any(name.startswith("word/media/") for name in archive.namelist())
     assert "pdf_media_removed" in report["warnings"]
+
+
+def test_restore_tokens_in_docx_and_xlsx(engine):
+    tokens = {
+        "[PERSON_A1B2C3D4]": "Ivan Petrov",
+        "[PHONE_E5F60708]": "+7 900 123-45-67",
+    }
+    document = Document()
+    document.add_paragraph("Owner: [PERSON_A1B2C3D4], phone [PHONE_E5F60708]")
+    document.add_table(rows=1, cols=1).cell(0, 0).text = "[PERSON_A1B2C3D4]"
+    source = io.BytesIO()
+    document.save(source)
+    output, mime, extension = restore_document_tokens(source.getvalue(), "docx", tokens, engine.settings)
+    restored = Document(io.BytesIO(output))
+    assert mime.endswith("wordprocessingml.document") and extension == "docx"
+    assert restored.paragraphs[0].text == "Owner: Ivan Petrov, phone +7 900 123-45-67"
+    assert restored.tables[0].cell(0, 0).text == "Ivan Petrov"
+
+    workbook = Workbook()
+    workbook.active["A1"] = "[PERSON_A1B2C3D4]"
+    workbook.active["B1"] = "[PHONE_E5F60708]"
+    source = io.BytesIO()
+    workbook.save(source)
+    output, mime, extension = restore_document_tokens(source.getvalue(), "xlsx", tokens, engine.settings)
+    restored = load_workbook(io.BytesIO(output))
+    assert mime.endswith("spreadsheetml.sheet") and extension == "xlsx"
+    assert restored.active["A1"].value == "Ivan Petrov"
+    assert restored.active["B1"].value == "+7 900 123-45-67"
+
+
+def test_restore_tokens_in_pptx_xml_and_escapes_source_text(engine):
+    source = io.BytesIO()
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("ppt/presentation.xml", '<p:presentation xmlns:p="urn:test"/>')
+        archive.writestr(
+            "ppt/slides/slide1.xml",
+            '<p:sld xmlns:p="urn:test"><p:t>[PERSON_A1B2C3D4]</p:t></p:sld>',
+        )
+    output, mime, extension = restore_document_tokens(
+        source.getvalue(), "pptx", {"[PERSON_A1B2C3D4]": "A & B"}, engine.settings
+    )
+    with zipfile.ZipFile(io.BytesIO(output)) as archive:
+        content = archive.read("ppt/slides/slide1.xml")
+    assert b"A &amp; B" in content
+    assert mime.endswith("presentationml.presentation") and extension == "pptx"

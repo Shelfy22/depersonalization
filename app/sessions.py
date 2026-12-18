@@ -1,7 +1,8 @@
-"""Reversible organization tokens backed by encrypted PostgreSQL session storage.
+"""Reversible session tokens backed by encrypted PostgreSQL session storage.
 
-Only organization names are persisted for restoration. Other detector findings use the
-normal ``Masker`` and are never written to the session database.
+The ordinary anonymization API deliberately remains irreversible.  A session is a
+separate, explicitly authorised workflow: every value which is replaced by a token is
+stored encrypted and may be restored only by the owner of that session before its TTL.
 """
 
 import base64
@@ -56,8 +57,52 @@ class SessionCipher:
         return hmac.digest(self.key, f"{namespace}:{value}".encode(), "sha256")
 
 
+class SessionMasker(Masker):
+    """Create opaque reversible tokens for every finding in one session.
+
+    Organization tokens are allocated before finalization, because a reviewed company
+    has to receive one stable token across a workbook and subsequent LLM messages.
+    Other entity values are allocated while the document is written.  The mapping is
+    kept only in this request object and is encrypted before the worker completes.
+    """
+
+    def __init__(self, organization_tokens: dict[str, str], mode: str = "replace"):
+        # ``redact`` is intentionally not supported for reversible sessions: a
+        # redacted value cannot be decoded.  Session creation normalises the mode,
+        # this guard also protects direct internal callers.
+        super().__init__("replace" if mode == "redact" else mode)
+        self.organization_tokens = organization_tokens
+        self.token_values: dict[str, tuple[str, str]] = {}
+        self._values: dict[tuple[str, str], str] = {}
+
+    def register_organizations(self, terms: list[str]) -> None:
+        """Bind reviewed canonical organization values to their preallocated tokens."""
+        for term in terms:
+            token = self.organization_tokens.get(term.casefold())
+            if token:
+                self.token_values[token] = ("ORGANIZATION", term)
+
+    def replacement(self, text, finding):
+        value = text[finding.start : finding.end]
+        if finding.entity_type == "ORGANIZATION":
+            token = self.organization_tokens.get(value.casefold())
+            if token:
+                return token
+        key = (finding.entity_type, value)
+        token = self._values.get(key)
+        if token is None:
+            token = _new_token(finding.entity_type)
+            self._values[key] = token
+            self.token_values[token] = (finding.entity_type, value)
+        return token
+
+
 class OrganizationMasker(Masker):
-    """Use opaque session tokens for reviewed organizations and normal masks otherwise."""
+    """Legacy organization-only masker used by non-session callers and tests.
+
+    Reversible sessions use :class:`SessionMasker`; retaining this small class keeps
+    the ordinary API's irreversible behaviour unchanged.
+    """
 
     def __init__(self, organization_tokens: dict[str, str], mode: str = "replace"):
         super().__init__(mode)
@@ -126,6 +171,15 @@ class SessionStore:
                         token VARCHAR(32),
                         PRIMARY KEY (session_id, term_digest),
                         UNIQUE (session_id, token)
+                    );
+                    CREATE TABLE IF NOT EXISTS anon_session_tokens (
+                        session_id UUID NOT NULL REFERENCES anon_report_sessions(session_id) ON DELETE CASCADE,
+                        token VARCHAR(96) NOT NULL,
+                        entity_type VARCHAR(40) NOT NULL,
+                        value_digest BYTEA NOT NULL,
+                        value_ciphertext BYTEA NOT NULL,
+                        PRIMARY KEY (session_id, token),
+                        UNIQUE (session_id, entity_type, value_digest)
                     );
                     CREATE TABLE IF NOT EXISTS anon_session_organization_exclusions (
                         session_id UUID NOT NULL REFERENCES anon_report_sessions(session_id) ON DELETE CASCADE,
@@ -357,10 +411,19 @@ class SessionStore:
                 (session_id,),
             )
 
-    def save_result(self, session_id: str, output: bytes, mime: str, extension: str, token_map: dict[str, str]):
+    def save_result(
+        self,
+        session_id: str,
+        output: bytes,
+        mime: str,
+        extension: str,
+        organization_tokens: dict[str, str],
+        reversible_tokens: dict[str, tuple[str, str]],
+    ):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._internal(cursor, session_id, {"finalizing"})
-            self._save_tokens(cursor, row["session_id"], token_map)
+            self._save_organization_tokens(cursor, row["session_id"], organization_tokens)
+            self._save_reversible_tokens(cursor, row["session_id"], reversible_tokens)
             cursor.execute(
                 """
                 UPDATE anon_report_sessions
@@ -442,10 +505,14 @@ class SessionStore:
                 ),
             )
 
-    def restore(self, session_id: str, user_id: str, text: str):
+    def restore_tokens(self, session_id: str, user_id: str) -> dict[str, str]:
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
             token_map = self._tokens(cursor, row["session_id"])
+        return token_map
+
+    def restore(self, session_id: str, user_id: str, text: str):
+        token_map = self.restore_tokens(session_id, user_id)
         if not token_map:
             return text
         pattern = re.compile("|".join(re.escape(token) for token in sorted(token_map, key=len, reverse=True)))
@@ -539,7 +606,7 @@ class SessionStore:
             for item in cursor.fetchall()
         ]
 
-    def _save_tokens(self, cursor, session_id, token_map: dict[str, str]):
+    def _save_organization_tokens(self, cursor, session_id, token_map: dict[str, str]):
         for term, token in token_map.items():
             digest = self.cipher.digest("organization", term.casefold())
             cursor.execute(
@@ -547,17 +614,64 @@ class SessionStore:
                 (token, session_id, digest),
             )
 
+    def _save_reversible_tokens(self, cursor, session_id, token_map: dict[str, tuple[str, str]]):
+        """Persist mappings encrypted with per-token authenticated data.
+
+        A digest prevents duplicate plaintext storage without making values visible in
+        database indexes.  The raw value is never stored in a JSON session payload.
+        """
+        for token, (entity_type, value) in token_map.items():
+            digest = self.cipher.digest(f"token:{entity_type}", value)
+            cursor.execute(
+                """
+                INSERT INTO anon_session_tokens (
+                    session_id, token, entity_type, value_digest, value_ciphertext
+                ) VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (session_id, token) DO UPDATE
+                SET entity_type = EXCLUDED.entity_type,
+                    value_digest = EXCLUDED.value_digest,
+                    value_ciphertext = EXCLUDED.value_ciphertext
+                """,
+                (
+                    session_id,
+                    token,
+                    entity_type,
+                    digest,
+                    self.cipher.encrypt(value, f"token:{session_id}:{token}"),
+                ),
+            )
+
     def _tokens(self, cursor, session_id):
+        cursor.execute(
+            """
+            SELECT token, value_ciphertext
+            FROM anon_session_tokens
+            WHERE session_id = %s
+            """,
+            (session_id,),
+        )
+        result = {
+            item["token"]: self.cipher.decrypt(
+                item["value_ciphertext"], f"token:{session_id}:{item['token']}"
+            ).decode("utf-8")
+            for item in cursor.fetchall()
+        }
+        # Sessions created before reversible PII was introduced have only this
+        # legacy organization table.  Keep them decodable until their TTL expires.
         cursor.execute(
             "SELECT token, term_digest, term_ciphertext FROM anon_session_organizations WHERE session_id = %s AND token IS NOT NULL",
             (session_id,),
         )
-        return {
-            item["token"]: self.cipher.decrypt(
+        result.update(
+            {
+                item["token"]: self.cipher.decrypt(
                 item["term_ciphertext"], f"organization:{session_id}:{bytes(item['term_digest']).hex()}"
-            ).decode("utf-8")
-            for item in cursor.fetchall()
-        }
+                ).decode("utf-8")
+                for item in cursor.fetchall()
+                if item["token"] not in result
+            }
+        )
+        return result
 
 
 class OrganizationSessionService:
@@ -566,16 +680,20 @@ class OrganizationSessionService:
         self.engine = engine
 
     def begin(self, context: SessionContext, data: bytes, kind: str, options: DocumentOptions):
-        # Organizations are opt-in in the ordinary API but mandatory in a reversible session.
+        # Organizations are opt-in in the ordinary API but mandatory in a reversible
+        # session.  A session always emits tokens, never ``[REDACTED]``, because
+        # every detected value must be recoverable for the authorised owner.
         entities = list(dict.fromkeys([*options.entities, EntityType.ORGANIZATION]))
-        session_options = options.model_copy(update={"entities": entities})
+        session_options = options.model_copy(update={"entities": entities, "mode": "replace"})
         session_id, _ = self.store.create(context, kind, data, session_options)
         return self.store.get_public(session_id, context.user_id)
 
     def begin_excel_preview(self, context: SessionContext, data: bytes, options: DocumentOptions, preview: dict):
         """Persist a validated XLSX and wait for the employee's column choices."""
         entities = list(dict.fromkeys([*options.entities, EntityType.ORGANIZATION]))
-        session_options = options.model_copy(update={"entities": entities, "excel_columns": []})
+        session_options = options.model_copy(
+            update={"entities": entities, "excel_columns": [], "mode": "replace"}
+        )
         session_id, _ = self.store.create(
             context, "xlsx", data, session_options, status="excel_configuring"
         )
@@ -616,7 +734,8 @@ class OrganizationSessionService:
         session, entries, exclusions = self.store.get_for_finalization(session_id)
         terms = [item["term"] for item in entries]
         tokens = {term.casefold(): _new_token() for term in terms}
-        masker = OrganizationMasker(tokens, session["options"].mode)
+        masker = SessionMasker(tokens, session["options"].mode)
+        masker.register_organizations(terms)
         with self.engine.gate:
             output, report = process_document(
                 session["data"],
@@ -633,6 +752,7 @@ class OrganizationSessionService:
             report["output_mime"],
             report["output_name"].rsplit(".", 1)[-1],
             tokens,
+            masker.token_values,
         )
         return report
 
@@ -758,10 +878,12 @@ def _strip_syntax_quotes(value: str) -> str:
     return value
 
 
-def _new_token():
-    # Keep a stable, workflow-friendly format. PDF output is now DOCX, so tokens
-    # no longer need to fit inside narrow PDF glyph rectangles.
-    return f"[ORG_{secrets.token_hex(8).upper()}]"
+def _new_token(entity_type: str = "ORGANIZATION"):
+    """Create an opaque token which still conveys its data category to the reviewer."""
+    label = re.sub(r"[^A-Z0-9_]", "_", str(entity_type).upper())[:40] or "SENSITIVE"
+    if label == "ORGANIZATION":
+        label = "ORG"
+    return f"[{label}_{secrets.token_hex(8).upper()}]"
 
 
 def _anonymized_filename(filename: str, extension: str | None) -> str:

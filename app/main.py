@@ -57,7 +57,12 @@ class BoundaryMiddleware:
                 return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
         limit = (
             self.settings.max_upload_mb * 1024**2 + 128 * 1024
-            if scope["path"] in {"/v1/documents", "/v1/sessions/documents", "/v1/sessions/excel/preview"}
+            if scope["path"] in {
+                "/v1/documents",
+                "/v1/sessions/documents",
+                "/v1/sessions/excel/preview",
+                "/v1/xlsx/inspect",
+            }
             else self.settings.max_text_chars * 8 + 128 * 1024
         )
         body = bytearray()
@@ -167,6 +172,9 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             "dictionary_api": "/v1/dictionaries",
             "organization_session_api": "/v1/sessions" if request.app.state.sessions else None,
             "excel_preview_api": "/v1/sessions/excel/preview" if request.app.state.sessions else None,
+            "xlsx_inspect_api": "/v1/xlsx/inspect",
+            "service_mode": settings.service_mode,
+            "max_xlsx_rows": settings.max_xlsx_rows,
             "max_document_chars": settings.max_document_chars,
             "models": {
                 "rubert": settings.rubert_model if detector.rubert else None,
@@ -270,6 +278,23 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
                 service.store.cancel(result["session_id"], parsed_context.user_id)
                 raise
             return result
+        finally:
+            await file.close()
+
+    @application.post("/v1/xlsx/inspect")
+    async def inspect_xlsx(file: UploadFile = File(...)):
+        """Route a workbook before creating a session or loading it for editing."""
+        try:
+            if PurePath(file.filename or "").suffix.lower() != ".xlsx":
+                raise ServiceError("xlsx_file_required", 415)
+            data = await file.read(settings.max_upload_mb * 1024**2 + 1)
+            if len(data) > settings.max_upload_mb * 1024**2:
+                raise ServiceError("upload_limit_exceeded", 413)
+            if not data:
+                raise ServiceError("empty_file")
+            from app.documents import inspect_xlsx_route
+
+            return await run_in_threadpool(inspect_xlsx_route, data, settings)
         finally:
             await file.close()
 

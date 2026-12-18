@@ -82,6 +82,13 @@ def check_zip(data: bytes, settings: Settings):
     return archive
 
 
+def _check_xlsx_dimensions(sheet, settings: Settings) -> None:
+    if (sheet.max_row or 0) > settings.max_xlsx_rows:
+        raise ServiceError("workbook_row_limit_exceeded", 413)
+    if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
+        raise ServiceError("workbook_cell_limit_exceeded", 413)
+
+
 def extract_docx(data: bytes, settings: Settings):
     result = Extracted(
         "docx",
@@ -145,8 +152,7 @@ def extract_xlsx(data: bytes, settings: Settings):
             # Treat names as input text too, but never reuse them in output workbook metadata.
             result.add(sheet.title, (sheet_index, 0, 0), settings)
             # Declared dimensions are attacker controlled; never iterate a full XFD x 1M sheet.
-            if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
-                raise ServiceError("workbook_cell_limit_exceeded", 413)
+            _check_xlsx_dimensions(sheet, settings)
             header_row = _xlsx_header_row(sheet)
             headers = {
                 cell.column: str(cell.value).strip()
@@ -829,8 +835,7 @@ def preview_xlsx_headers(data: bytes, settings: Settings) -> dict:
         sheets = []
         visited = 0
         for sheet in workbook.worksheets:
-            if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
-                raise ServiceError("workbook_cell_limit_exceeded", 413)
+            _check_xlsx_dimensions(sheet, settings)
             header_row, headers = _xlsx_headers(sheet)
             visited += (sheet.max_row or 0) * (sheet.max_column or 0)
             if visited > settings.max_cells:
@@ -846,6 +851,40 @@ def preview_xlsx_headers(data: bytes, settings: Settings) -> dict:
                 }
             )
         return {"sheets": sheets}
+    finally:
+        workbook.close()
+
+
+def inspect_xlsx_route(data: bytes, settings: Settings) -> dict:
+    """Read workbook dimensions only, before choosing a processing worker."""
+    from openpyxl import load_workbook
+
+    with check_zip(data, settings) as archive:
+        if "xl/workbook.xml" not in set(archive.namelist()):
+            raise ServiceError("invalid_xlsx")
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
+    except Exception as exc:
+        raise ServiceError("invalid_xlsx") from exc
+    try:
+        sheets = [
+            {
+                "name": sheet.title,
+                "rows": sheet.max_row or 0,
+                "columns": sheet.max_column or 0,
+                "declared_cells": (sheet.max_row or 0) * (sheet.max_column or 0),
+            }
+            for sheet in workbook.worksheets
+        ]
+        max_rows = max((item["rows"] for item in sheets), default=0)
+        return {
+            "sheets": sheets,
+            "max_rows": max_rows,
+            "recommended_processor": "large_xlsx"
+            if max_rows > settings.xlsx_large_route_rows
+            else "standard",
+            "large_xlsx_threshold_rows": settings.xlsx_large_route_rows,
+        }
     finally:
         workbook.close()
 
@@ -893,8 +932,7 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
     cursor = 0
     visited = 0
     for sheet in workbook.worksheets:
-        if (sheet.max_row or 0) * (sheet.max_column or 0) > settings.max_cells:
-            raise ServiceError("workbook_cell_limit_exceeded", 413)
+        _check_xlsx_dimensions(sheet, settings)
         header_row, headers = _xlsx_headers(sheet)
         data_ranges = _xlsx_data_ranges(sheet, header_row, headers)
         for row in sheet.iter_rows():

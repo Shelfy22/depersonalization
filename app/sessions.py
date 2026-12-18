@@ -86,6 +86,7 @@ class SessionStore:
         self.database_url = url
         self.ttl = settings.session_ttl_seconds
         self.download_ttl = settings.download_token_ttl_seconds
+        self.processor = settings.service_mode
 
     def connect(self):
         try:
@@ -105,6 +106,7 @@ class SessionStore:
                         email_ciphertext BYTEA,
                         filename_ciphertext BYTEA NOT NULL,
                         source_kind VARCHAR(8) NOT NULL,
+                        processor VARCHAR(16) NOT NULL DEFAULT 'standard',
                         source_ciphertext BYTEA NOT NULL,
                         options_json JSONB NOT NULL,
                         status VARCHAR(32) NOT NULL,
@@ -141,6 +143,7 @@ class SessionStore:
                     CREATE INDEX IF NOT EXISTS anon_session_download_tokens_expiry
                         ON anon_session_download_tokens (expires_at);
                     ALTER TABLE anon_report_sessions ADD COLUMN IF NOT EXISTS error_code VARCHAR(80);
+                    ALTER TABLE anon_report_sessions ADD COLUMN IF NOT EXISTS processor VARCHAR(16) NOT NULL DEFAULT 'standard';
                     """
                 )
         except ServiceError:
@@ -172,8 +175,8 @@ class SessionStore:
                     """
                     INSERT INTO anon_report_sessions (
                         session_id, owner_digest, chat_digest, email_ciphertext, filename_ciphertext,
-                        source_kind, source_ciphertext, options_json, status, expires_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                        source_kind, processor, source_ciphertext, options_json, status, expires_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
                     """,
                     (
                         session_id,
@@ -182,6 +185,7 @@ class SessionStore:
                         self.cipher.encrypt(context.user_email, f"email:{session_id}") if context.user_email else None,
                         self.cipher.encrypt(context.filename, f"filename:{session_id}"),
                         kind,
+                        self.processor,
                         self.cipher.encrypt(data, f"source:{session_id}"),
                         options_json,
                         status,
@@ -489,6 +493,7 @@ class SessionStore:
             "session_id": str(row["session_id"]),
             "status": row["status"],
             "source_kind": row["source_kind"],
+            "processor": row.get("processor", "standard"),
             "organizations": organizations,
             "organization_count": len(organizations),
             "expires_at": row["expires_at"].isoformat(),
@@ -500,6 +505,7 @@ class SessionStore:
         return {
             "session_id": str(session_id),
             "kind": row["source_kind"],
+            "processor": row.get("processor", "standard"),
             "data": self.cipher.decrypt(row["source_ciphertext"], f"source:{session_id}"),
             "filename": self.cipher.decrypt(row["filename_ciphertext"], f"filename:{session_id}").decode("utf-8"),
             "options": DocumentOptions.model_validate(row["options_json"]),

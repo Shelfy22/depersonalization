@@ -10,6 +10,7 @@ from openpyxl.worksheet.table import Table
 from app.documents import (
     export_pdf_with_layout,
     extract,
+    inspect_xlsx_route,
     preview_xlsx_headers,
     process_document,
     validate_xlsx_column_policy,
@@ -204,6 +205,29 @@ def test_xlsx_column_policy_rejects_unknown_header(engine):
             [ExcelSheetColumns(sheet="Sheet", organization_columns=["Неизвестная колонка"])],
             engine.settings,
         )
+
+
+def test_xlsx_inspector_routes_by_row_threshold(settings):
+    workbook = Workbook()
+    workbook.active.append(["Код"])
+    workbook.active.append(["1"])
+    stream = io.BytesIO()
+    workbook.save(stream)
+    settings.xlsx_large_route_rows = 1
+    inspection = inspect_xlsx_route(stream.getvalue(), settings)
+    assert inspection["max_rows"] == 2
+    assert inspection["recommended_processor"] == "large_xlsx"
+
+
+def test_xlsx_row_limit_has_dedicated_error(engine):
+    workbook = Workbook()
+    workbook.active.append(["Код"])
+    workbook.active.append(["1"])
+    stream = io.BytesIO()
+    workbook.save(stream)
+    engine.settings.max_xlsx_rows = 1
+    with pytest.raises(ServiceError, match="workbook_row_limit_exceeded"):
+        process_document(stream.getvalue(), "xlsx", DocumentOptions(output="document"), engine)
 
 
 def test_guided_xlsx_masks_only_data_rows_of_native_table(engine, monkeypatch):

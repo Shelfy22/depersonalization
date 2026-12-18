@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     max_unpacked_mb: int = Field(default=150, ge=1, le=500)
     max_pages: int = Field(default=500, ge=1)
     max_cells: int = Field(default=200_000, ge=1)
+    # The regular worker is deliberately small and responsive. The dedicated
+    # large-XLSX worker overrides these values in compose.
+    max_xlsx_rows: int = Field(default=20_000, ge=1, le=1_000_000)
+    xlsx_large_route_rows: int = Field(default=20_000, ge=1, le=1_000_000)
+    service_mode: Literal["standard", "large_xlsx"] = "standard"
     queue_size: int = Field(default=4, ge=1, le=32)
     max_jobs: int = Field(default=32, ge=1, le=1000)
     job_ttl_seconds: int = Field(default=1800, ge=10)

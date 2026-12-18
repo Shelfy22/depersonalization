@@ -237,7 +237,10 @@ class SessionStore:
         status: str = "detecting",
     ):
         session_id = uuid.uuid4()
-        owner = self.cipher.digest("owner", context.user_id)
+        # The historical column is kept for database compatibility.  Session
+        # authorization is now capability-based: only the random session_id is
+        # required for subsequent calls.
+        owner = self.cipher.digest("legacy-owner", str(session_id))
         expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl)
         options_json = json.dumps(options.model_dump(mode="json"), separators=(",", ":"))
         try:
@@ -292,9 +295,9 @@ class SessionStore:
                 (session_id, digest, self.cipher.encrypt(value, f"organization-exclusion:{session_id}:{digest.hex()}")),
             )
 
-    def add_terms(self, session_id: str, user_id: str, terms: list[str]):
+    def add_terms(self, session_id: str, terms: list[str]):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review"})
+            row = self._session(cursor, session_id, {"review"})
             for value in _unique_terms(terms):
                 cursor.execute(
                     "DELETE FROM anon_session_organization_exclusions WHERE session_id = %s AND term_digest = %s",
@@ -303,10 +306,10 @@ class SessionStore:
             self._insert_terms(cursor, row["session_id"], terms, "manual")
             return self._public(cursor, row)
 
-    def remove_terms(self, session_id: str, user_id: str, terms: list[str]):
+    def remove_terms(self, session_id: str, terms: list[str]):
         """Remove false organization candidates before the employee confirms review."""
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review"})
+            row = self._session(cursor, session_id, {"review"})
             for value in _unique_terms(terms):
                 cursor.execute(
                     "DELETE FROM anon_session_organizations WHERE session_id = %s AND term_digest = %s",
@@ -315,13 +318,13 @@ class SessionStore:
             self._insert_exclusions(cursor, row["session_id"], terms)
             return self._public(cursor, row)
 
-    def review_terms(self, session_id: str, user_id: str, add: list[str], exclude: list[str]):
+    def review_terms(self, session_id: str, add: list[str], exclude: list[str]):
         """Apply one employee review message atomically before finalization."""
         excluded = _unique_terms(exclude)
         excluded_keys = {value.casefold() for value in excluded}
         added = [value for value in _unique_terms(add) if value.casefold() not in excluded_keys]
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review"})
+            row = self._session(cursor, session_id, {"review"})
             for value in excluded:
                 cursor.execute(
                     "DELETE FROM anon_session_organizations WHERE session_id = %s AND term_digest = %s",
@@ -336,43 +339,28 @@ class SessionStore:
             self._insert_terms(cursor, row["session_id"], added, "manual")
             return {**self._public(cursor, row), "added": added, "excluded": excluded}
 
-    def get_public(self, session_id: str, user_id: str):
+    def get_public(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, _VISIBLE_STATES)
+            row = self._session(cursor, session_id, _VISIBLE_STATES)
             return self._public(cursor, row)
-
-    def active(self, user_id: str, chat_id: str):
-        """List, rather than guess, all non-expired sessions for one chat context."""
-        with self.connect() as connection, connection.cursor() as cursor:
-            self._purge(cursor)
-            cursor.execute(
-                """
-                SELECT * FROM anon_report_sessions
-                WHERE owner_digest = %s AND chat_digest = %s AND status IN ('excel_configuring', 'detecting', 'review', 'finalizing', 'awaiting_llm')
-                ORDER BY created_at DESC
-                LIMIT 20
-                """,
-                (self.cipher.digest("owner", user_id), self.cipher.digest("chat", chat_id)),
-            )
-            return {"sessions": [self._public(cursor, row) for row in cursor.fetchall()]}
 
     def get_for_detection(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
             row = self._internal(cursor, session_id, {"detecting"})
             return self._decode_row(cursor, row)
 
-    def get_for_excel_configuration(self, session_id: str, user_id: str):
+    def get_for_excel_configuration(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"excel_configuring"})
+            row = self._session(cursor, session_id, {"excel_configuring"})
             if row["source_kind"] != "xlsx":
                 raise ServiceError("excel_configuration_not_available", 409)
             return self._decode_row(cursor, row)
 
     def complete_excel_configuration(
-        self, session_id: str, user_id: str, columns: list[ExcelSheetColumns]
+        self, session_id: str, columns: list[ExcelSheetColumns]
     ):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"excel_configuring"})
+            row = self._session(cursor, session_id, {"excel_configuring"})
             options = DocumentOptions.model_validate(row["options_json"])
             options = options.model_copy(update={"excel_columns": columns})
             cursor.execute(
@@ -386,9 +374,9 @@ class SessionStore:
             row["status"] = "detecting"
             return self._public(cursor, row)
 
-    def revert_excel_configuration(self, session_id: str, user_id: str):
+    def revert_excel_configuration(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"detecting"})
+            row = self._session(cursor, session_id, {"detecting"})
             cursor.execute(
                 "UPDATE anon_report_sessions SET status = 'excel_configuring' WHERE session_id = %s",
                 (row["session_id"],),
@@ -403,9 +391,9 @@ class SessionStore:
                 (row["session_id"],),
             )
 
-    def claim_finalization(self, session_id: str, user_id: str):
+    def claim_finalization(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"review"})
+            row = self._session(cursor, session_id, {"review"})
             cursor.execute(
                 "UPDATE anon_report_sessions SET status = 'finalizing', error_code = NULL WHERE session_id = %s",
                 (row["session_id"],),
@@ -466,9 +454,9 @@ class SessionStore:
             # There is no safe secondary persistence channel for an unavailable database.
             pass
 
-    def result(self, session_id: str, user_id: str):
+    def result(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
+            row = self._session(cursor, session_id, {"awaiting_llm"})
             if not row["result_ciphertext"]:
                 raise ServiceError("session_result_not_available", 409)
             return (
@@ -480,11 +468,11 @@ class SessionStore:
                 ),
             )
 
-    def issue_download_token(self, session_id: str, user_id: str):
+    def issue_download_token(self, session_id: str):
         token = secrets.token_urlsafe(32)
         expires_at = datetime.now(UTC) + timedelta(seconds=self.download_ttl)
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
+            row = self._session(cursor, session_id, {"awaiting_llm"})
             if not row["result_ciphertext"]:
                 raise ServiceError("session_result_not_available", 409)
             self._purge(cursor)
@@ -523,34 +511,31 @@ class SessionStore:
                 ),
             )
 
-    def restore_tokens(self, session_id: str, user_id: str) -> dict[str, str]:
+    def restore_tokens(self, session_id: str) -> dict[str, str]:
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, {"awaiting_llm"})
+            row = self._session(cursor, session_id, {"awaiting_llm"})
             token_map = self._tokens(cursor, row["session_id"])
         return token_map
 
-    def restore(self, session_id: str, user_id: str, text: str):
-        token_map = self.restore_tokens(session_id, user_id)
+    def restore(self, session_id: str, text: str):
+        token_map = self.restore_tokens(session_id)
         if not token_map:
             return text
         pattern = re.compile("|".join(re.escape(token) for token in sorted(token_map, key=len, reverse=True)))
         return pattern.sub(lambda match: token_map[match.group(0)], text)
 
-    def cancel(self, session_id: str, user_id: str):
+    def cancel(self, session_id: str):
         with self.connect() as connection, connection.cursor() as cursor:
-            row = self._authorized(cursor, session_id, user_id, _VISIBLE_STATES)
+            row = self._session(cursor, session_id, _VISIBLE_STATES)
             cursor.execute("DELETE FROM anon_report_sessions WHERE session_id = %s", (row["session_id"],))
 
-    def _authorized(self, cursor, session_id: str, user_id: str, states: set[str]):
+    def _session(self, cursor, session_id: str, states: set[str]):
         try:
             parsed = uuid.UUID(session_id)
         except ValueError as exc:
             raise ServiceError("session_not_found_or_expired", 404) from exc
         self._purge(cursor)
-        cursor.execute(
-            "SELECT * FROM anon_report_sessions WHERE session_id = %s AND owner_digest = %s",
-            (parsed, self.cipher.digest("owner", user_id)),
-        )
+        cursor.execute("SELECT * FROM anon_report_sessions WHERE session_id = %s", (parsed,))
         row = cursor.fetchone()
         if row is None:
             raise ServiceError("session_not_found_or_expired", 404)
@@ -704,7 +689,7 @@ class OrganizationSessionService:
         entities = list(dict.fromkeys([*options.entities, EntityType.ORGANIZATION]))
         session_options = options.model_copy(update={"entities": entities, "mode": "replace"})
         session_id, _ = self.store.create(context, kind, data, session_options)
-        return self.store.get_public(session_id, context.user_id)
+        return self.store.get_public(session_id)
 
     def begin_excel_preview(self, context: SessionContext, data: bytes, options: DocumentOptions, preview: dict):
         """Persist a validated XLSX and wait for the employee's column choices."""
@@ -715,21 +700,21 @@ class OrganizationSessionService:
         session_id, _ = self.store.create(
             context, "xlsx", data, session_options, status="excel_configuring"
         )
-        return {**self.store.get_public(session_id, context.user_id), "excel": preview}
+        return {**self.store.get_public(session_id), "excel": preview}
 
-    def configure_excel_columns(self, session_id: str, user_id: str, columns: list[ExcelSheetColumns]):
+    def configure_excel_columns(self, session_id: str, columns: list[ExcelSheetColumns]):
         from app.documents import validate_xlsx_column_policy
 
-        session = self.store.get_for_excel_configuration(session_id, user_id)
+        session = self.store.get_for_excel_configuration(session_id)
         validate_xlsx_column_policy(session["data"], columns, self.engine.settings)
-        return self.store.complete_excel_configuration(session_id, user_id, columns)
+        return self.store.complete_excel_configuration(session_id, columns)
 
-    def review_organizations(self, session_id: str, user_id: str, message: str):
+    def review_organizations(self, session_id: str, message: str):
         add, exclude = parse_organization_review(message)
-        return self.store.review_terms(session_id, user_id, add, exclude)
+        return self.store.review_terms(session_id, add, exclude)
 
-    def revert_excel_configuration(self, session_id: str, user_id: str):
-        self.store.revert_excel_configuration(session_id, user_id)
+    def revert_excel_configuration(self, session_id: str):
+        self.store.revert_excel_configuration(session_id)
 
     def detect(self, session_id: str):
         from app.documents import detect_xlsx_organizations, extract
@@ -745,8 +730,8 @@ class OrganizationSessionService:
                 terms = [source[item.start : item.end] for item in findings if item.entity_type == "ORGANIZATION"]
         self.store.complete_detection(session_id, terms)
 
-    def claim_finalization(self, session_id: str, user_id: str):
-        return self.store.claim_finalization(session_id, user_id)
+    def claim_finalization(self, session_id: str):
+        return self.store.claim_finalization(session_id)
 
     def finalize(self, session_id: str):
         session, entries, exclusions = self.store.get_for_finalization(session_id)

@@ -90,10 +90,15 @@ class DocumentOptions(Options):
 
 
 class SessionContext(BaseModel):
-    """Identity supplied by the trusted gateway; only user_id authorizes a session."""
+    """Metadata for a bearer-session workflow.
+
+    ``user_id`` is accepted only for backward-compatible n8n payloads and is not
+    used for authorization.  The cryptographically random ``session_id`` returned
+    by the service is the bearer credential for subsequent calls.
+    """
 
     model_config = ConfigDict(extra="forbid")
-    user_id: str = Field(min_length=1, max_length=128)
+    user_id: str | None = Field(default=None, max_length=128)
     chat_id: str | None = Field(default=None, max_length=128)
     user_email: str | None = Field(default=None, max_length=254)
     filename: str = Field(min_length=1, max_length=255)
@@ -138,7 +143,8 @@ class ExcelSheetColumns(BaseModel):
 
 class SessionTermsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    user_id: str = Field(min_length=1, max_length=128)
+    # Deprecated compatibility field; authorization is by session_id.
+    user_id: str | None = Field(default=None, max_length=128)
     terms: list[str] = Field(min_length=1, max_length=500)
 
     @model_validator(mode="after")
@@ -150,7 +156,8 @@ class SessionTermsRequest(BaseModel):
 
 class SessionActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    user_id: str = Field(min_length=1, max_length=128)
+    # Deprecated compatibility field; authorization is by session_id.
+    user_id: str | None = Field(default=None, max_length=128)
 
 
 class OrganizationReviewRequest(SessionActionRequest):

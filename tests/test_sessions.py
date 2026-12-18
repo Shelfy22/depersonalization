@@ -144,13 +144,13 @@ def test_organization_review_parser_deduplicates_terms():
 def test_session_api_requires_database_configuration(client):
     response = client.post(
         "/v1/sessions/text",
-        json={"user_id": "employee-42", "filename": "message.txt", "text": "ООО Альфа"},
+        json={"filename": "message.txt", "text": "ООО Альфа"},
     )
     assert response.status_code == 503
     assert response.json() == {"error": "organization_sessions_not_configured"}
 
 
-def test_active_sessions_requires_database_configuration(client):
-    response = client.get("/v1/sessions/active", headers={"X-User-Id": "employee-42", "X-Chat-Id": "chat-1"})
-    assert response.status_code == 503
-    assert response.json() == {"error": "organization_sessions_not_configured"}
+def test_active_sessions_are_disabled_for_bearer_session_workflow(client):
+    response = client.get("/v1/sessions/active")
+    assert response.status_code == 410
+    assert response.json() == {"error": "session_id_required"}

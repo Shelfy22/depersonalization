@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import PurePath
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, Header, Request, Security, UploadFile
+from fastapi import FastAPI, File, Form, Request, Security, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
@@ -257,7 +257,7 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         try:
             session_tasks(request).submit_detection(result["session_id"])
         except ServiceError:
-            service.store.cancel(result["session_id"], context.user_id)
+            service.store.cancel(result["session_id"])
             raise
         return result
 
@@ -289,7 +289,7 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             try:
                 session_tasks(request).submit_detection(result["session_id"])
             except ServiceError:
-                service.store.cancel(result["session_id"], parsed_context.user_id)
+                service.store.cancel(result["session_id"])
                 raise
             return result
         finally:
@@ -349,48 +349,44 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         finally:
             await file.close()
 
-    # This fixed route must precede /v1/sessions/{session_id}; otherwise the
-    # literal word "active" would be treated as an invalid session UUID.
+    # Session ids are bearer credentials.  n8n stores the current id in its own
+    # conversation/workflow state instead of discovering sessions by user/chat.
     @application.get("/v1/sessions/active")
-    def active_sessions(
-        request: Request,
-        user_id: str = Header(..., alias="X-User-Id"),
-        chat_id: str = Header(..., alias="X-Chat-Id"),
-    ):
-        return session_service(request).store.active(user_id, chat_id)
+    def active_sessions():
+        raise ServiceError("session_id_required", 410)
 
     @application.get("/v1/sessions/{session_id}")
-    def session_status(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
-        return session_service(request).store.get_public(session_id, user_id)
+    def session_status(request: Request, session_id: str):
+        return session_service(request).store.get_public(session_id)
 
     @application.post("/v1/sessions/{session_id}/excel-columns", status_code=202)
     def configure_excel_columns(request: Request, session_id: str, payload: ExcelColumnsRequest):
         service = session_service(request)
-        result = service.configure_excel_columns(session_id, payload.user_id, payload.columns)
+        result = service.configure_excel_columns(session_id, payload.columns)
         try:
             session_tasks(request).submit_detection(session_id)
         except ServiceError:
-            service.revert_excel_configuration(session_id, payload.user_id)
+            service.revert_excel_configuration(session_id)
             raise
         return {"session_id": session_id, "status": result["status"], "status_url": f"/v1/sessions/{session_id}"}
 
     @application.post("/v1/sessions/{session_id}/organizations")
     def add_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
-        return session_service(request).store.add_terms(session_id, payload.user_id, payload.terms)
+        return session_service(request).store.add_terms(session_id, payload.terms)
 
     @application.delete("/v1/sessions/{session_id}/organizations")
     def remove_session_organizations(request: Request, session_id: str, payload: SessionTermsRequest):
-        return session_service(request).store.remove_terms(session_id, payload.user_id, payload.terms)
+        return session_service(request).store.remove_terms(session_id, payload.terms)
 
     @application.post("/v1/sessions/{session_id}/organizations/review")
     def review_session_organizations(request: Request, session_id: str, payload: OrganizationReviewRequest):
         """Accept one human-friendly Add/Exclude message for a reviewed session."""
-        return session_service(request).review_organizations(session_id, payload.user_id, payload.message)
+        return session_service(request).review_organizations(session_id, payload.message)
 
     @application.post("/v1/sessions/{session_id}/finalize", status_code=202)
     def finalize_session(request: Request, session_id: str, payload: SessionActionRequest):
         service = session_service(request)
-        result = service.claim_finalization(session_id, payload.user_id)
+        result = service.claim_finalization(session_id)
         try:
             session_tasks(request).submit_finalization(session_id)
         except ServiceError:
@@ -403,8 +399,8 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
         }
 
     @application.get("/v1/sessions/{session_id}/result")
-    def session_result(request: Request, session_id: str, user_id: str = Header(..., alias="X-User-Id")):
-        output, mime, filename = session_service(request).store.result(session_id, user_id)
+    def session_result(request: Request, session_id: str):
+        output, mime, filename = session_service(request).store.result(session_id)
         return Response(
             output,
             media_type=mime,
@@ -413,23 +409,22 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
 
     @application.post("/v1/sessions/{session_id}/download-link")
     def session_download_link(request: Request, session_id: str, payload: SessionActionRequest):
-        return session_service(request).store.issue_download_token(session_id, payload.user_id)
+        return session_service(request).store.issue_download_token(session_id)
 
     @application.post("/v1/sessions/{session_id}/restore")
     def restore_session(request: Request, session_id: str, payload: RestoreRequest):
-        return {"text": session_service(request).store.restore(session_id, payload.user_id, payload.text)}
+        return {"text": session_service(request).store.restore(session_id, payload.text)}
 
     @application.post("/v1/sessions/{session_id}/restore/document")
     async def restore_session_document(
         request: Request,
         session_id: str,
         file: UploadFile = File(...),
-        user_id: str = Form(...),
     ):
         """Restore all reversible session tokens in TXT, DOCX, XLSX, PPTX or PDF.
 
         A PDF is converted to DOCX before replacement, matching the existing PDF
-        anonymization flow.  The owner check occurs before any token mapping is read.
+        anonymization flow.  The session id is checked before any token mapping is read.
         """
         try:
             kind = PurePath(file.filename or "").suffix.lower().lstrip(".")
@@ -441,7 +436,7 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
             if not data:
                 raise ServiceError("empty_file")
             store = session_service(request).store
-            token_map = await run_in_threadpool(store.restore_tokens, session_id, user_id)
+            token_map = await run_in_threadpool(store.restore_tokens, session_id)
             output, mime, extension = await run_in_threadpool(
                 restore_document_tokens, data, kind, token_map, settings
             )
@@ -451,7 +446,7 @@ def create_app(settings: Settings | None = None, engine: DetectionEngine | None 
 
     @application.delete("/v1/sessions/{session_id}", status_code=204)
     def cancel_session(request: Request, session_id: str, payload: SessionActionRequest):
-        session_service(request).store.cancel(session_id, payload.user_id)
+        session_service(request).store.cancel(session_id)
         return Response(status_code=204)
 
     @application.get("/downloads/{token}")

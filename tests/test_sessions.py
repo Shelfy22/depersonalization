@@ -48,6 +48,23 @@ def test_session_masker_makes_every_entity_reversible():
     assert restored == text
 
 
+def test_session_masker_uses_distinct_tokens_for_excel_columns():
+    finding = Finding(start=0, end=5, entity_type="ORGANIZATION", score=1, sources=["test"])
+    masker = SessionMasker({})
+    masker.set_excel_column("Data", "Supplier")
+    supplier = masker.apply("North", [finding])
+    masker.clear_excel_column()
+    masker.set_excel_column("Data", "Buyer")
+    buyer = masker.apply("North", [finding])
+    masker.clear_excel_column()
+    assert supplier.startswith("[ORG_SUPPLIER_")
+    assert buyer.startswith("[ORG_BUYER_")
+    assert supplier != buyer
+    labels = {kind for kind, value in masker.token_values.values() if value == "North"}
+    assert any(label.startswith("ORG_SUPPLIER_") for label in labels)
+    assert any(label.startswith("ORG_BUYER_") for label in labels)
+
+
 def test_reviewed_organization_wins_over_overlapping_model_finding(engine, monkeypatch):
     text = "Деан"
     original_detect = engine.rules.analyze

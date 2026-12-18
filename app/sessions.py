@@ -6,6 +6,7 @@ stored encrypted and may be restored only by the owner of that session before it
 """
 
 import base64
+import hashlib
 import hmac
 import json
 import queue
@@ -74,6 +75,21 @@ class SessionMasker(Masker):
         self.organization_tokens = organization_tokens
         self.token_values: dict[str, tuple[str, str]] = {}
         self._values: dict[tuple[str, str], str] = {}
+        self._excel_context: str | None = None
+
+    def set_excel_column(self, sheet_name: str, header: str | None) -> None:
+        """Make XLSX placeholders visibly distinct for each source column.
+
+        A short digest distinguishes equal headings on different sheets without
+        putting a confidential full sheet name into the token.  The readable header
+        fragment lets an employee identify the column in an LLM response.
+        """
+        source = f"{sheet_name}\x1f{header or 'column'}"
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:6].upper()
+        self._excel_context = f"{_token_slug(header or 'column')}_{digest}"
+
+    def clear_excel_column(self) -> None:
+        self._excel_context = None
 
     def register_organizations(self, terms: list[str]) -> None:
         """Bind reviewed canonical organization values to their preallocated tokens."""
@@ -84,16 +100,18 @@ class SessionMasker(Masker):
 
     def replacement(self, text, finding):
         value = text[finding.start : finding.end]
-        if finding.entity_type == "ORGANIZATION":
+        entity_type = str(finding.entity_type)
+        if entity_type == "ORGANIZATION" and self._excel_context is None:
             token = self.organization_tokens.get(value.casefold())
             if token:
                 return token
-        key = (finding.entity_type, value)
+        token_type = _xlsx_token_type(entity_type, self._excel_context)
+        key = (token_type, value)
         token = self._values.get(key)
         if token is None:
-            token = _new_token(finding.entity_type)
+            token = _new_token(token_type)
             self._values[key] = token
-            self.token_values[token] = (finding.entity_type, value)
+            self.token_values[token] = (token_type, value)
         return token
 
 
@@ -733,9 +751,14 @@ class OrganizationSessionService:
     def finalize(self, session_id: str):
         session, entries, exclusions = self.store.get_for_finalization(session_id)
         terms = [item["term"] for item in entries]
-        tokens = {term.casefold(): _new_token() for term in terms}
+        # XLSX has an explicit employee-selected column policy.  Allocate reviewed
+        # organization tokens lazily per column so, for example, Supplier and Buyer
+        # remain distinguishable to the external LLM.  Other formats keep one
+        # stable organization token across the whole document.
+        tokens = {} if session["kind"] == "xlsx" else {term.casefold(): _new_token() for term in terms}
         masker = SessionMasker(tokens, session["options"].mode)
-        masker.register_organizations(terms)
+        if tokens:
+            masker.register_organizations(terms)
         with self.engine.gate:
             output, report = process_document(
                 session["data"],
@@ -884,6 +907,32 @@ def _new_token(entity_type: str = "ORGANIZATION"):
     if label == "ORGANIZATION":
         label = "ORG"
     return f"[{label}_{secrets.token_hex(8).upper()}]"
+
+
+_CYRILLIC_TOKEN_SLUG = str.maketrans(
+    {
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+        "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+        "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "c",
+        "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu",
+        "я": "ya",
+    }
+)
+
+
+def _token_slug(value: str) -> str:
+    transliterated = value.casefold().translate(_CYRILLIC_TOKEN_SLUG)
+    slug = re.sub(r"[^a-z0-9]+", "_", transliterated).strip("_").upper()
+    return slug[:20] or "COLUMN"
+
+
+def _xlsx_token_type(entity_type: str, context: str | None) -> str:
+    """Attach the explicit XLSX column identity while retaining the PII category."""
+    base = "ORG" if entity_type == "ORGANIZATION" else re.sub(r"[^A-Z0-9_]", "_", entity_type.upper())
+    # ``anon_session_tokens.entity_type`` is deliberately bounded.  Keep the
+    # complete column context (including its collision-resistant suffix) and use
+    # a concise semantic prefix for unusually long entity names.
+    return f"{base[:12]}_{context}" if context else base
 
 
 def _anonymized_filename(filename: str, extension: str | None) -> str:

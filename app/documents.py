@@ -1124,7 +1124,19 @@ def process_xlsx_document(
             findings = by_cell[id(entry.cell)]
             all_findings.extend(findings)
             if findings:
-                value = masker.apply(entry.display, findings)
+                # A reversible session masker receives the current sheet/header
+                # so values selected in different Excel columns do not collapse
+                # into visually indistinguishable generic tokens.  Duck typing
+                # avoids a documents<->sessions import cycle.
+                set_column = getattr(masker, "set_excel_column", None)
+                clear_column = getattr(masker, "clear_excel_column", None)
+                if callable(set_column):
+                    set_column(entry.sheet_name, entry.header)
+                try:
+                    value = masker.apply(entry.display, findings)
+                finally:
+                    if callable(clear_column):
+                        clear_column()
                 entry.cell.value = value
                 if value.startswith("["):
                     alignment = copy(entry.cell.alignment)

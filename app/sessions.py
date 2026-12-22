@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import queue
 import re
 import secrets
@@ -25,6 +26,8 @@ from app.documents import process_document
 from app.engine import DetectionEngine, Masker
 from app.errors import ServiceError
 from app.schemas import DocumentOptions, EntityType, ExcelSheetColumns, SessionContext
+
+logger = logging.getLogger(__name__)
 
 
 class SessionCipher:
@@ -803,6 +806,11 @@ class SessionTaskManager:
             except ServiceError as exc:
                 self.sessions.store.fail(session_id, exc.code)
             except Exception:
+                # The public API intentionally does not disclose document content
+                # through exception messages.  Keep the traceback in the protected
+                # container log so operators can diagnose unexpected large-file
+                # failures instead of seeing only session_processing_failed.
+                logger.exception("Session worker failed during %s", action)
                 self.sessions.store.fail(session_id, "session_processing_failed")
             finally:
                 self.pending.task_done()

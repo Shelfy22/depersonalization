@@ -926,12 +926,16 @@ def _xlsx_column_role(sheet_name: str, header: str | None, selections) -> str | 
     return None
 
 
-def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
+def _xlsx_inputs(workbook, settings: Settings, excel_columns=None, organization_terms=None):
     entries: list[XlsxCellInput] = []
     business_codes: set[str] = set()
     pieces: list[str] = []
     cursor = 0
     visited = 0
+    reviewed_patterns = [
+        re.compile(re.escape(value), re.IGNORECASE)
+        for value in _unique_text(organization_terms or [])
+    ]
     for sheet in workbook.worksheets:
         _check_xlsx_dimensions(sheet, settings)
         header_row, headers = _xlsx_headers(sheet)
@@ -970,11 +974,23 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
                 if (
                     isinstance(value, (int, float))
                     and not _is_xlsx_personal_field(header)
-                    and column_role != "organization"
+                    and column_role not in {"organization", "pii"}
                 ):
                     continue
                 display = _xlsx_display(value)
                 if not display:
+                    continue
+                # Large guided workbooks must not concatenate every ordinary
+                # business cell into a single NER source string.  Keep the
+                # selected PII/organization columns plus cells that contain a
+                # reviewed organization, preserving the intentional global
+                # replacement without making a 500k-row workbook exceed the
+                # text limit before any value is changed.
+                if (
+                    excel_columns
+                    and column_role not in {"pii", "organization"}
+                    and not any(pattern.search(display) for pattern in reviewed_patterns)
+                ):
                     continue
                 # In the guided workflow header aliases are informative only.
                 # They become a masking instruction solely when the employee
@@ -999,7 +1015,7 @@ def _xlsx_inputs(workbook, settings: Settings, excel_columns=None):
                     XlsxCellInput(cell, display, start, end, header, forced_entity, sheet.title, column_role)
                 )
     source = "".join(pieces)
-    if len(source) > settings.max_document_chars:
+    if not excel_columns and len(source) > settings.max_document_chars:
         raise ServiceError("document_text_limit_exceeded", 413)
     return source, entries, business_codes
 
@@ -1036,7 +1052,9 @@ def _xlsx_reviewed_organization_findings(source: str, terms, excluded_terms) -> 
 
 
 def _xlsx_findings(workbook, options: DocumentOptions, engine: DetectionEngine, organization_terms, excluded_terms):
-    source, entries, business_codes = _xlsx_inputs(workbook, engine.settings, options.excel_columns)
+    source, entries, business_codes = _xlsx_inputs(
+        workbook, engine.settings, options.excel_columns, organization_terms
+    )
     if options.excel_columns:
         findings = _xlsx_reviewed_organization_findings(source, organization_terms, excluded_terms)
     else:

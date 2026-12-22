@@ -6,10 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
 WORKDIR /service
 COPY pyproject.toml ./
 COPY app ./app
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6,<3' \
+RUN case ",${INSTALL_EXTRAS}," in \
+        *,ml,*|*,gliner,*) pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6,<3' ;; \
+    esac \
     && pip install --no-cache-dir ".[${INSTALL_EXTRAS}]" \
     && useradd --create-home --uid 10001 service \
-    && mkdir /models /state && chown service:service /models /state
+    && mkdir /models && chown service:service /models
 COPY scripts ./scripts
 USER service
 EXPOSE 8000

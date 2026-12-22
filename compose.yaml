@@ -35,7 +35,14 @@ services:
   # It shares the API and PostgreSQL session store with anonymizer, but does
   # not load ruBERT/GLiNER because guided XLSX processing is column-based.
   anonymizer-large:
-    image: depersonalization-anonymizer
+    # Build a separate non-ML image.  Presidio imports optional GLiNER modules
+    # at import time when they are installed, even when ANON_ENABLE_GLINER is
+    # false; keeping the package out of this worker prevents that startup path.
+    image: depersonalization-anonymizer-large
+    build:
+      context: .
+      args:
+        INSTALL_EXTRAS: pdf
     env_file: .env
     environment:
       HF_HOME: /models

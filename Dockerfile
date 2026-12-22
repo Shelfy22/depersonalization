@@ -7,7 +7,9 @@ WORKDIR /service
 COPY pyproject.toml ./
 COPY app ./app
 RUN case ",${INSTALL_EXTRAS}," in \
-        *,ml,*|*,gliner,*) pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch>=2.6,<3' ;; \
+        *,ml,*|*,gliner,*) \
+            pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0' \
+            && python -c "import torch; assert callable(torch.jit.script)" ;; \
     esac \
     && pip install --no-cache-dir ".[${INSTALL_EXTRAS}]" \
     && useradd --create-home --uid 10001 service \

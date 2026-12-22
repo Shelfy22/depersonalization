@@ -10,7 +10,9 @@ services:
     environment:
       HF_HOME: /models
     ports:
-      - "127.0.0.1:8000:8000"
+      # Only the regular worker is published on the host.  The large XLSX
+      # worker is reached by n8n through ai-net as http://anonymizer-large:8000.
+      - "${ANON_BIND_ADDRESS:-127.0.0.1}:${ANON_HOST_PORT:-8000}:8000"
     volumes:
       - model-cache:/models
     networks: [ai-net]

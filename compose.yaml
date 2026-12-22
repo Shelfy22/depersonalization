@@ -61,7 +61,10 @@ services:
     networks: [ai-net]
     read_only: true
     tmpfs:
-      - /tmp:size=256m,mode=1777
+      # openpyxl writes a temporary worksheet XML while saving.  A 500k-row
+      # workbook exceeds the normal 256 MB tmpfs even when the final XLSX is
+      # comparatively small.
+      - /tmp:size=${ANON_LARGE_TMPFS_SIZE:-4g},mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
